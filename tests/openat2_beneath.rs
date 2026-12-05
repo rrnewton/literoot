@@ -339,11 +339,12 @@ fn scoped_openat2_preserves_the_original_anchor_and_how() {
     fs::write(run.join("renaming/replacement/leaf"), b"stale-name-decoy\n")
         .expect("SETUP replacement decoy");
     let root_device = fs::metadata("/").expect("SETUP root device").dev();
-    let data_device = fs::metadata("/data").expect("SETUP data device").dev();
-    assert_ne!(root_device, data_device, "SETUP retain / to /data topology");
-    assert_eq!(fs::metadata(&run).unwrap().dev(), data_device, "SETUP own fixture is on /data");
+    // Record host placement without requiring /data or a separate device.
+    // The original tar regression owns its cross-mount preconditions.
+    let data_device = fs::metadata("/data").map(|md| md.dev());
+    let fixture_device = fs::metadata(&run).expect("SETUP fixture device").dev();
     assert_eq!(fs::metadata(&root).unwrap().dev(), fs::metadata(&same_mount_anchor).unwrap().dev());
-    save(&run.join("topology.txt"), format!("identity_root=/ dev={root_device}\ndata=/data dev={data_device}\nsame_mount_root={}\nsame_mount_anchor={}\n", root.display(), same_mount_anchor.display()).as_bytes());
+    save(&run.join("topology.txt"), format!("identity_root=/ dev={root_device}\ndata=/data dev={data_device:?}\nfixture={} dev={fixture_device}\nsame_mount_root={}\nsame_mount_anchor={}\n", run.display(), root.display(), same_mount_anchor.display()).as_bytes());
 
     let source = run.join("probe.c");
     save(&source, PROBE.as_bytes());
