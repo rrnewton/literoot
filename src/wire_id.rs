@@ -18,9 +18,9 @@
 //! lives in one section, so [`check_preload`] reads only the ELF
 //! header fields, the section headers, the section-name bytes, and
 //! the one 52-byte record. File size is never a refusal. A path that
-//! is not a regular file refuses by name before any read, because
-//! only a regular file has the length and offsets the region read
-//! bounds-checks against.
+//! is not a regular file refuses by name before any read: the
+//! guest's loader can only map a regular file, so a non-regular
+//! path can never be a working preload.
 
 use std::fs::File;
 use std::io;
@@ -203,6 +203,7 @@ trait Source {
     fn read_at(&self, at: u64, buf: &mut [u8]) -> Result<bool, ReadWireIdError>;
 }
 
+#[cfg_attr(not(test), allow(dead_code))] // the slice twin's source; production reads through FileSource
 struct SliceSource<'a>(&'a [u8]);
 
 impl Source for SliceSource<'_> {
@@ -261,6 +262,7 @@ impl Source for FileSource<'_> {
 /// The `.literoot_wire_id` record of an ELF64 little-endian file's
 /// bytes, read through its section headers with every offset
 /// bounds-checked. For a caller that already holds the bytes.
+#[cfg_attr(not(test), allow(dead_code))] // the slice twin of wire_id_of_file; production reads through the file path, tests hold the bytes
 pub fn wire_id_of(file: &[u8]) -> Result<[u8; WIRE_ID_LEN], ElfError> {
     wire_id_source(&SliceSource(file)).map_err(|e| match e {
         ReadWireIdError::Elf(e) => e,
@@ -457,11 +459,13 @@ pub fn check_preload(path: &std::path::Path) -> Result<(), String> {
     let shown = path.display();
     let metadata = std::fs::metadata(path)
         .map_err(|e| format!("cannot read the preload {shown}: {e}"))?;
-    // Only a regular file has the length and offsets the region
-    // read bounds-checks against. A character device can be endless,
-    // a FIFO would block or stream, and a directory cannot be read
-    // as bytes; refuse each by name here, before any read, rather
-    // than bounding a size. A regular preload of any size is
+    // The guest's loader can only map a regular file, so a
+    // non-regular path can never be a working preload; refuse it
+    // here by name, with one named answer on every filesystem.
+    // The region reads themselves are already bounded by the
+    // opened file's length and reached through the O_NONBLOCK
+    // open below, so this check is about what can ever load, not
+    // about bounding a read. A regular preload of any size is
     // admitted or refused by its record, never by its size.
     if !metadata.is_file() {
         return Err(format!("the preload {shown} is not a regular file"));
@@ -1003,7 +1007,58 @@ pub(crate) mod tests {
                 edit(64 + WIRE_ID_LEN + 28, b"x"),
                 Err(ElfError::Malformed("unterminated section name")),
             ),
+            (
+                "longer name with matching prefix",
+                elf(&[(b".literoot_wire_idX", PROGBITS, &WIRE_ID_RECORD)]),
+                Err(ElfError::Absent),
+            ),
+            (
+                "shorter prefix name",
+                elf(&[(b".literoot_wire_i", PROGBITS, &WIRE_ID_RECORD)]),
+                Err(ElfError::Absent),
+            ),
+            (
+                "name at table end",
+                edit(wire_header, &29u32.to_le_bytes()),
+                Err(ElfError::Malformed("unterminated section name")),
+            ),
+            (
+                "name table out of range",
+                edit(shoff + 128 + 0x20, &4096u64.to_le_bytes()),
+                Err(ElfError::Malformed("section out of range")),
+            ),
+            (
+                "name table end overflows",
+                edit(shoff + 128 + 0x18, &u64::MAX.to_le_bytes()),
+                Err(ElfError::Malformed("section end overflows")),
+            ),
         ];
+        // A name of 70 bytes crosses the matcher's 64-byte chunk
+        // boundary; the name table holding it is over 128 bytes.
+        let long_prefix = {
+            let mut name = WIRE_ID_SECTION.to_vec();
+            name.extend_from_slice(&[b'x'; 53]);
+            name
+        };
+        let long_plain = [b'a'; 70];
+        let filler = [b'b'; 60];
+        let chunk_fixtures: Vec<(&str, Vec<u8>, Result<[u8; WIRE_ID_LEN], ElfError>)> = vec![
+            (
+                "long matching-prefix name crosses chunks",
+                elf(&[(&long_prefix, PROGBITS, &WIRE_ID_RECORD)]),
+                Err(ElfError::Absent),
+            ),
+            (
+                "long names before the record section",
+                elf(&[
+                    (&long_plain, PROGBITS, b"x"),
+                    (&filler, PROGBITS, b"y"),
+                    (WIRE_ID_SECTION, PROGBITS, &WIRE_ID_RECORD),
+                ]),
+                Ok(WIRE_ID_RECORD),
+            ),
+        ];
+        let fixtures = fixtures.into_iter().chain(chunk_fixtures).collect::<Vec<_>>();
         for (name, bytes, expected) in fixtures {
             let path = scratch.0.join("fixture.so");
             std::fs::write(&path, &bytes).unwrap();
