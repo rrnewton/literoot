@@ -13,6 +13,19 @@
 //! route's fingerprint is its first 8 bytes. The constant is pasted from the
 //! computed value, never typed, and `wire_digest_is_pinned` (initial_packet)
 //! recomputes it.
+//!
+//! Reading a preload's record never needs the whole file: the record
+//! lives in one section, so [`check_preload`] reads only the ELF
+//! header fields, the section headers, the section-name bytes, and
+//! the one 52-byte record. File size is never a refusal. A path that
+//! is not a regular file refuses by name before any read, because
+//! only a regular file has the length and offsets the region read
+//! bounds-checks against.
+
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::FileExt as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 
 /// Bumped with any change to `Refusal` or its nested kinds, as Detcore's
 /// `GLOBAL_RPC_REVISION` is; the refusal-wire domain catches what a missed
@@ -158,9 +171,6 @@ pub enum ElfError {
     BadRecord(&'static str),
 }
 
-fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(b.get(at..at.checked_add(2)?)?.try_into().ok()?))
-}
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(at..at.checked_add(4)?)?.try_into().ok()?))
 }
@@ -168,73 +178,273 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(at..at.checked_add(8)?)?.try_into().ok()?))
 }
 
-/// The `.literoot_wire_id` record of an ELF64 little-endian file's bytes,
-/// read through its section headers with every offset bounds-checked.
+/// Why reading a wire identity from a file failed.
+#[derive(Debug)]
+pub enum ReadWireIdError {
+    /// The file could not be read, or is not a regular file whose
+    /// region can be read. The caller refuses this as an unreadable
+    /// preload, as it did when the whole file was read.
+    Io(io::Error),
+    /// The record region is missing or malformed, with the reason
+    /// [`wire_id_of`] gives for the same bytes.
+    Elf(ElfError),
+}
+
+fn malformed(why: &'static str) -> ReadWireIdError {
+    ReadWireIdError::Elf(ElfError::Malformed(why))
+}
+
+/// The bytes a record read may touch: a file length, and bounded
+/// reads at absolute offsets. A read past the end is `Ok(false)`,
+/// not an error, so the parser names it exactly as it names a
+/// truncated slice.
+trait Source {
+    fn file_len(&self) -> u64;
+    fn read_at(&self, at: u64, buf: &mut [u8]) -> Result<bool, ReadWireIdError>;
+}
+
+struct SliceSource<'a>(&'a [u8]);
+
+impl Source for SliceSource<'_> {
+    fn file_len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_at(&self, at: u64, buf: &mut [u8]) -> Result<bool, ReadWireIdError> {
+        let Some(start) = usize::try_from(at).ok() else {
+            return Ok(false);
+        };
+        let Some(end) = start.checked_add(buf.len()) else {
+            return Ok(false);
+        };
+        match self.0.get(start..end) {
+            Some(bytes) => {
+                buf.copy_from_slice(bytes);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+}
+
+struct FileSource<'a> {
+    file: &'a File,
+    len: u64,
+}
+
+impl Source for FileSource<'_> {
+    fn file_len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&self, at: u64, buf: &mut [u8]) -> Result<bool, ReadWireIdError> {
+        // Bounds first: an offset at or past 2^63 is not a valid
+        // pread offset and would fail EINVAL, which the caller would
+        // refuse as an unreadable file. A read that cannot lie
+        // within the file is out of range, exactly as a slice read
+        // past the end is, so both paths name it with the same
+        // structural reason.
+        let Some(end) = at.checked_add(buf.len() as u64) else {
+            return Ok(false);
+        };
+        if end > self.len {
+            return Ok(false);
+        }
+        match self.file.read_exact_at(buf, at) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+            Err(e) => Err(ReadWireIdError::Io(e)),
+        }
+    }
+}
+
+/// The `.literoot_wire_id` record of an ELF64 little-endian file's
+/// bytes, read through its section headers with every offset
+/// bounds-checked. For a caller that already holds the bytes.
 pub fn wire_id_of(file: &[u8]) -> Result<[u8; WIRE_ID_LEN], ElfError> {
+    wire_id_source(&SliceSource(file)).map_err(|e| match e {
+        ReadWireIdError::Elf(e) => e,
+        // A slice read cannot fail with an I/O error.
+        ReadWireIdError::Io(_) => ElfError::Malformed("section out of range"),
+    })
+}
+
+/// The `.literoot_wire_id` record of a regular file, reading only
+/// the record region: the ELF header fields that locate the section
+/// headers, the section headers, the section-name bytes, and the
+/// one 52-byte record. Everything else in the file is never read,
+/// so no file size refuses here. A file that is not a regular file
+/// has no such region and refuses as an I/O error before any read.
+pub fn wire_id_of_file(file: &File) -> Result<[u8; WIRE_ID_LEN], ReadWireIdError> {
+    let metadata = file.metadata().map_err(ReadWireIdError::Io)?;
+    if !metadata.is_file() {
+        return Err(ReadWireIdError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        )));
+    }
+    wire_id_source(&FileSource {
+        file,
+        len: metadata.len(),
+    })
+}
+
+/// One 64-byte section header at `shoff + i * 64`, with the old
+/// reader's two distinct out-of-range reasons: an offset that
+/// cannot be computed, and a header that cannot be read whole.
+fn header_at<S: Source>(
+    src: &S,
+    shoff: u64,
+    i: u16,
+) -> Result<[u8; 64], ReadWireIdError> {
+    let at = shoff
+        .checked_add(u64::from(i) * 64)
+        .ok_or_else(|| malformed("section header offset out of range"))?;
+    at.checked_add(64)
+        .ok_or_else(|| malformed("section header offset out of range"))?;
+    let mut header = [0u8; 64];
+    if !src.read_at(at, &mut header)? {
+        return Err(malformed("section header out of range"));
+    }
+    Ok(header)
+}
+
+/// A section's byte range from its header, validated against the
+/// file length as the old whole-file `body` validated it.
+fn section_range<S: Source>(
+    src: &S,
+    header: &[u8; 64],
+) -> Result<(u64, u64), ReadWireIdError> {
+    let off = u64_at(header, 0x18).unwrap();
+    let size = u64_at(header, 0x20).unwrap();
+    let end = off
+        .checked_add(size)
+        .ok_or_else(|| malformed("section end overflows"))?;
+    if end > src.file_len() {
+        return Err(malformed("section out of range"));
+    }
+    Ok((off, end))
+}
+
+/// Whether the section name at `name_at` in the name table
+/// `names_off..names_end` is the wire-id section name. The name is
+/// scanned in 64-byte chunks to its NUL — the old reader's
+/// unterminated-name refusal keeps its precedence over a mismatch,
+/// so a mismatching name is still scanned to its end — but no name
+/// byte outside the table is read, and the name is never stored.
+fn name_matches<S: Source>(
+    src: &S,
+    names_off: u64,
+    names_end: u64,
+    name_at: u32,
+) -> Result<bool, ReadWireIdError> {
+    let size = names_end - names_off;
+    let start = u64::from(name_at);
+    if start > size {
+        return Err(malformed("section name out of range"));
+    }
+    let mut pos = start;
+    let mut name_len: u64 = 0;
+    let mut matched = true;
+    let mut chunk = [0u8; 64];
+    while pos < size {
+        let want = ((size - pos).min(64)) as usize;
+        if !src.read_at(names_off + pos, &mut chunk[..want])? {
+            return Err(malformed("section out of range"));
+        }
+        for &byte in &chunk[..want] {
+            if byte == 0 {
+                return Ok(matched && name_len == WIRE_ID_SECTION.len() as u64);
+            }
+            if matched {
+                if name_len < WIRE_ID_SECTION.len() as u64 {
+                    if byte != WIRE_ID_SECTION[name_len as usize] {
+                        matched = false;
+                    }
+                } else {
+                    matched = false;
+                }
+            }
+            name_len += 1;
+        }
+        pos += want as u64;
+    }
+    Err(malformed("unterminated section name"))
+}
+
+fn wire_id_source<S: Source>(src: &S) -> Result<[u8; WIRE_ID_LEN], ReadWireIdError> {
     use ElfError::*;
     const SHT_NOBITS: u32 = 8;
     const SHN_XINDEX: u16 = 0xffff;
-    if file.get(..4) != Some(b"\x7fELF".as_slice()) {
-        return Err(Malformed("not an ELF file"));
+    let mut magic = [0u8; 4];
+    if !src.read_at(0, &mut magic)? || magic[..] != b"\x7fELF"[..] {
+        return Err(malformed("not an ELF file"));
     }
-    if file.get(4) != Some(&2) {
-        return Err(Malformed("not ELFCLASS64"));
+    let mut byte = [0u8; 1];
+    if !src.read_at(4, &mut byte)? || byte[0] != 2 {
+        return Err(malformed("not ELFCLASS64"));
     }
-    if file.get(5) != Some(&1) {
-        return Err(Malformed("not little-endian"));
+    if !src.read_at(5, &mut byte)? || byte[0] != 1 {
+        return Err(malformed("not little-endian"));
     }
-    let shoff = u64_at(file, 0x28).ok_or(Malformed("truncated header"))?;
-    let shentsize = u16_at(file, 0x3a).ok_or(Malformed("truncated header"))?;
-    let shnum = u16_at(file, 0x3c).ok_or(Malformed("truncated header"))?;
-    let shstrndx = u16_at(file, 0x3e).ok_or(Malformed("truncated header"))?;
+    let mut word = [0u8; 8];
+    if !src.read_at(0x28, &mut word)? {
+        return Err(malformed("truncated header"));
+    }
+    let shoff = u64::from_le_bytes(word);
+    let mut half = [0u8; 2];
+    if !src.read_at(0x3a, &mut half)? {
+        return Err(malformed("truncated header"));
+    }
+    let shentsize = u16::from_le_bytes(half);
+    if !src.read_at(0x3c, &mut half)? {
+        return Err(malformed("truncated header"));
+    }
+    let shnum = u16::from_le_bytes(half);
+    if !src.read_at(0x3e, &mut half)? {
+        return Err(malformed("truncated header"));
+    }
+    let shstrndx = u16::from_le_bytes(half);
     if shentsize != 64 {
-        return Err(Malformed("section header size is not 64"));
+        return Err(malformed("section header size is not 64"));
     }
     if shnum == 0 || shstrndx == SHN_XINDEX {
-        return Err(Malformed("extended section numbering is not supported"));
+        return Err(malformed("extended section numbering is not supported"));
     }
     if shstrndx >= shnum {
-        return Err(Malformed("section name table index out of range"));
+        return Err(malformed("section name table index out of range"));
     }
-    let header = |i: u16| -> Result<&[u8], ElfError> {
-        let at = usize::try_from(shoff)
-            .ok()
-            .and_then(|o| o.checked_add(usize::from(i) * 64))
-            .ok_or(Malformed("section header offset out of range"))?;
-        file.get(at..at.checked_add(64).ok_or(Malformed("section header offset out of range"))?)
-            .ok_or(Malformed("section header out of range"))
-    };
-    let body = |h: &[u8]| -> Result<&[u8], ElfError> {
-        let off = usize::try_from(u64_at(h, 0x18).unwrap()).map_err(|_| Malformed("section offset out of range"))?;
-        let size = usize::try_from(u64_at(h, 0x20).unwrap()).map_err(|_| Malformed("section size out of range"))?;
-        let end = off.checked_add(size).ok_or(Malformed("section end overflows"))?;
-        file.get(off..end).ok_or(Malformed("section out of range"))
-    };
-    let names = body(header(shstrndx)?)?;
+    let names_header = header_at(src, shoff, shstrndx)?;
+    let (names_off, names_end) = section_range(src, &names_header)?;
     let mut found = None;
     for i in 0..shnum {
-        let h = header(i)?;
-        let name_at = u32_at(h, 0).unwrap() as usize;
-        let name = names.get(name_at..).ok_or(Malformed("section name out of range"))?;
-        let end = name.iter().position(|&b| b == 0).ok_or(Malformed("unterminated section name"))?;
-        if &name[..end] != WIRE_ID_SECTION {
+        let header = header_at(src, shoff, i)?;
+        let name_at = u32_at(&header, 0).unwrap();
+        if !name_matches(src, names_off, names_end, name_at)? {
             continue;
         }
         if found.is_some() {
-            return Err(Duplicate);
+            return Err(ReadWireIdError::Elf(Duplicate));
         }
-        if u32_at(h, 4).unwrap() == SHT_NOBITS {
-            return Err(BadRecord("the section holds no bytes (SHT_NOBITS)"));
+        if u32_at(&header, 4).unwrap() == SHT_NOBITS {
+            return Err(ReadWireIdError::Elf(BadRecord(
+                "the section holds no bytes (SHT_NOBITS)",
+            )));
         }
-        let record = body(h)?;
-        let record: [u8; WIRE_ID_LEN] =
-            record.try_into().map_err(|_| BadRecord("the section is not 52 bytes"))?;
+        let (off, end) = section_range(src, &header)?;
+        if end - off != WIRE_ID_LEN as u64 {
+            return Err(ReadWireIdError::Elf(BadRecord("the section is not 52 bytes")));
+        }
+        let mut record = [0u8; WIRE_ID_LEN];
+        if !src.read_at(off, &mut record)? {
+            return Err(malformed("section out of range"));
+        }
         if &record[..16] != WIRE_ID_MAGIC {
-            return Err(BadRecord("wrong magic"));
+            return Err(ReadWireIdError::Elf(BadRecord("wrong magic")));
         }
         found = Some(record);
     }
-    found.ok_or(Absent)
+    found.ok_or(ReadWireIdError::Elf(Absent))
 }
 
 /// The launcher's pre-spawn check of the preload library at `path`: its
@@ -244,17 +454,35 @@ pub fn wire_id_of(file: &[u8]) -> Result<[u8; WIRE_ID_LEN], ElfError> {
 /// stops an old library then (§4.9).
 #[allow(dead_code)] // The launcher's run path is its caller.
 pub fn check_preload(path: &std::path::Path) -> Result<(), String> {
-    // A preload library is a few MB; the cap bounds a wrong path.
-    const MAX: u64 = 512 << 20;
     let shown = path.display();
-    let len = std::fs::metadata(path)
-        .map_err(|e| format!("cannot read the preload {shown}: {e}"))?
-        .len();
-    if len > MAX {
-        return Err(format!("the preload {shown} is larger than {MAX} bytes"));
+    let metadata = std::fs::metadata(path)
+        .map_err(|e| format!("cannot read the preload {shown}: {e}"))?;
+    // Only a regular file has the length and offsets the region
+    // read bounds-checks against. A character device can be endless,
+    // a FIFO would block or stream, and a directory cannot be read
+    // as bytes; refuse each by name here, before any read, rather
+    // than bounding a size. A regular preload of any size is
+    // admitted or refused by its record, never by its size.
+    if !metadata.is_file() {
+        return Err(format!("the preload {shown} is not a regular file"));
     }
-    let file = std::fs::read(path).map_err(|e| format!("cannot read the preload {shown}: {e}"))?;
-    check_record(&shown.to_string(), wire_id_of(&file), REFUSAL_RPC_REVISION, &LITEROOT_WIRE_DIGEST)
+    // O_NONBLOCK so a path swapped for a FIFO after the check above
+    // cannot block the open; wire_id_of_file re-checks the opened
+    // file before reading. It does not affect pread on a regular
+    // file.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("cannot read the preload {shown}: {e}"))?;
+    let record = match wire_id_of_file(&file) {
+        Ok(record) => Ok(record),
+        Err(ReadWireIdError::Elf(e)) => Err(e),
+        Err(ReadWireIdError::Io(e)) => {
+            return Err(format!("cannot read the preload {shown}: {e}"));
+        }
+    };
+    check_record(&shown.to_string(), record, REFUSAL_RPC_REVISION, &LITEROOT_WIRE_DIGEST)
 }
 
 pub(crate) fn check_record(
@@ -456,6 +684,331 @@ pub(crate) mod tests {
             format!("literoot\u{1f}{}", identity.replacen(':', "", 1)),
         ] {
             assert!(split_selector(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    use std::cell::Cell;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::FileExt as _;
+    use std::path::Path;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+
+    /// The old whole-file cap: 512 MiB.
+    const OLD_CAP: u64 = 512 << 20;
+
+    /// A fresh directory under the temporary directory, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Scratch {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "literoot-wire-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Write `bytes` as a preload larger than the old 512 MiB cap:
+    /// the ELF stub at the front, then a sparse tail. The format
+    /// allows the hole — every section and header sits in the stub,
+    /// so the trailing bytes are never part of the record region —
+    /// and `set_len` leaves them unallocated where the filesystem
+    /// can.
+    fn sparse_preload(dir: &Path, bytes: &[u8]) -> PathBuf {
+        let path = dir.join("preload.so");
+        std::fs::write(&path, bytes).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(OLD_CAP + 4096).unwrap();
+        assert!(
+            std::fs::metadata(&path).unwrap().len() > OLD_CAP,
+            "the fixture is over the old cap"
+        );
+        path
+    }
+
+    /// A preload larger than the old 512 MiB cap is admitted by its
+    /// record: size alone never refuses. (The cap refused by size
+    /// before the record was read; the debug preload is already
+    /// 123 MB and grows.)
+    #[test]
+    fn check_preload_admits_preload_over_old_512mib_cap() {
+        let scratch = Scratch::new("over-cap");
+        let bytes = elf(&[(WIRE_ID_SECTION, PROGBITS, &WIRE_ID_RECORD)]);
+        let path = sparse_preload(&scratch.0, &bytes);
+        assert_eq!(check_preload(&path), Ok(()));
+    }
+
+    /// A preload over the old cap with a bad record still refuses
+    /// by name: removing the size limit removed no record check.
+    #[test]
+    fn check_preload_refuses_bad_record_over_old_cap_by_name() {
+        let scratch = Scratch::new("over-cap-bad-record");
+
+        let mut other = WIRE_ID_RECORD;
+        other[51] ^= 1;
+        let path = sparse_preload(&scratch.0, &elf(&[(WIRE_ID_SECTION, PROGBITS, &other)]));
+        let err = check_preload(&path).unwrap_err();
+        assert!(err.contains(" has wire ") && err.contains("not this launcher's"), "{err}");
+        assert!(!err.contains("larger than"), "refused for its record, not its size: {err}");
+
+        let mut magic = WIRE_ID_RECORD;
+        magic[0] ^= 1;
+        let path = sparse_preload(&scratch.0, &elf(&[(WIRE_ID_SECTION, PROGBITS, &magic)]));
+        let err = check_preload(&path).unwrap_err();
+        assert!(err.contains("unreadable wire identity: wrong magic"), "{err}");
+
+        let path = sparse_preload(&scratch.0, &elf(&[(b".text", PROGBITS, b"code")]));
+        let err = check_preload(&path).unwrap_err();
+        assert!(err.contains("carries no wire identity"), "{err}");
+    }
+
+    /// A character device, a FIFO and a directory each refuse by
+    /// name before any read: none has the length and offsets the
+    /// region read bounds-checks against. The FIFO case returning
+    /// at all proves the refusal precedes the open that would
+    /// block.
+    #[test]
+    fn check_preload_refuses_non_regular_paths_by_name() {
+        let scratch = Scratch::new("non-regular");
+        for path in [Path::new("/dev/null"), Path::new("/dev/zero"), scratch.0.as_path()] {
+            assert_eq!(
+                check_preload(path).unwrap_err(),
+                format!("the preload {} is not a regular file", path.display()),
+                "{path:?}"
+            );
+        }
+        let fifo = scratch.0.join("preload.fifo");
+        let cstr = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cstr.as_ptr(), 0o600) }, 0, "mkfifo");
+        assert_eq!(
+            check_preload(&fifo).unwrap_err(),
+            format!("the preload {} is not a regular file", fifo.display())
+        );
+    }
+
+    /// A `Source` wrapper counting the bytes its successful reads
+    /// transferred.
+    struct Counting<S> {
+        inner: S,
+        read: Cell<usize>,
+    }
+
+    impl<S: Source> Source for Counting<S> {
+        fn file_len(&self) -> u64 {
+            self.inner.file_len()
+        }
+
+        fn read_at(&self, at: u64, buf: &mut [u8]) -> Result<bool, ReadWireIdError> {
+            let ok = self.inner.read_at(at, buf)?;
+            if ok {
+                self.read.set(self.read.get() + buf.len());
+            }
+            Ok(ok)
+        }
+    }
+
+    /// Only the record region is read: on a sparse preload larger
+    /// than the old cap, with its section headers, name table and
+    /// record past the cap rather than at the front, the parser
+    /// transfers exactly the region's 395 bytes — 20 header fields,
+    /// 64 name-table header, 192 section headers, 67 name bytes,
+    /// 52 record — and nothing of the gap or the tail.
+    #[test]
+    fn wire_id_reads_only_the_record_region() {
+        let scratch = Scratch::new("record-region");
+        let path = scratch.0.join("preload.so");
+        let shoff = OLD_CAP;
+        let names_at = shoff + 192;
+        let record_at = names_at + 29;
+        let mut names = vec![0u8];
+        names.extend_from_slice(WIRE_ID_SECTION);
+        names.push(0);
+        names.extend_from_slice(b".shstrtab\0");
+        assert_eq!(names.len(), 29);
+        let mut header = [0u8; 64];
+        header[..4].copy_from_slice(b"\x7fELF");
+        header[4] = 2;
+        header[5] = 1;
+        header[6] = 1;
+        header[0x28..0x30].copy_from_slice(&shoff.to_le_bytes());
+        header[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes());
+        header[0x3c..0x3e].copy_from_slice(&3u16.to_le_bytes());
+        header[0x3e..0x40].copy_from_slice(&2u16.to_le_bytes());
+        let mut wire_header = [0u8; 64];
+        wire_header[..4].copy_from_slice(&1u32.to_le_bytes());
+        wire_header[4..8].copy_from_slice(&PROGBITS.to_le_bytes());
+        wire_header[0x18..0x20].copy_from_slice(&record_at.to_le_bytes());
+        wire_header[0x20..0x28].copy_from_slice(&(WIRE_ID_LEN as u64).to_le_bytes());
+        let mut names_header = [0u8; 64];
+        names_header[..4].copy_from_slice(&19u32.to_le_bytes());
+        names_header[4..8].copy_from_slice(&3u32.to_le_bytes());
+        names_header[0x18..0x20].copy_from_slice(&names_at.to_le_bytes());
+        names_header[0x20..0x28].copy_from_slice(&(names.len() as u64).to_le_bytes());
+        std::fs::write(&path, header).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(record_at + WIRE_ID_LEN as u64 + 4096).unwrap();
+        file.write_all_at(&[0u8; 64], shoff).unwrap();
+        file.write_all_at(&wire_header, shoff + 64).unwrap();
+        file.write_all_at(&names_header, shoff + 128).unwrap();
+        file.write_all_at(&names, names_at).unwrap();
+        file.write_all_at(&WIRE_ID_RECORD, record_at).unwrap();
+        drop(file);
+
+        let file = File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        assert!(len > OLD_CAP, "the fixture is over the old cap: {len}");
+        let counting = Counting {
+            inner: FileSource { file: &file, len },
+            read: Cell::new(0),
+        };
+        let record = wire_id_source(&counting).unwrap();
+        assert_eq!(record, WIRE_ID_RECORD);
+        assert_eq!(counting.read.get(), 395, "only record-region bytes are read");
+        assert!(counting.read.get() < 1024, "far under any whole-file read");
+        assert_eq!(wire_id_of_file(&file).unwrap(), record, "the public path agrees");
+    }
+
+    fn file_outcome(path: &Path) -> Result<[u8; WIRE_ID_LEN], ElfError> {
+        let file = File::open(path).unwrap();
+        match wire_id_of_file(&file) {
+            Ok(record) => Ok(record),
+            Err(ReadWireIdError::Elf(e)) => Err(e),
+            Err(ReadWireIdError::Io(e)) => panic!("io outcome for a regular fixture: {e}"),
+        }
+    }
+
+    /// The slice reader and the file reader are one core: on valid
+    /// and malformed fixtures alike they return identical outcomes,
+    /// including a section-header offset at 2^63, which a pread
+    /// would refuse with EINVAL if the file path reached it
+    /// unchecked.
+    #[test]
+    fn wire_id_and_wire_id_of_file_agree() {
+        let scratch = Scratch::new("differential");
+        let good = elf(&[(WIRE_ID_SECTION, PROGBITS, &WIRE_ID_RECORD)]);
+        let edit = |at: usize, bytes: &[u8]| {
+            let mut f = good.clone();
+            f[at..at + bytes.len()].copy_from_slice(bytes);
+            f
+        };
+        let shoff = u64::from_le_bytes(good[0x28..0x30].try_into().unwrap()) as usize;
+        let wire_header = shoff + 64;
+        let mut magic = WIRE_ID_RECORD;
+        magic[0] ^= 1;
+        let fixtures: Vec<(&str, Vec<u8>, Result<[u8; WIRE_ID_LEN], ElfError>)> = vec![
+            ("valid", good.clone(), Ok(WIRE_ID_RECORD)),
+            (
+                "absent",
+                elf(&[(b".text", PROGBITS, b"code")]),
+                Err(ElfError::Absent),
+            ),
+            (
+                "duplicate",
+                elf(&[
+                    (WIRE_ID_SECTION, PROGBITS, &WIRE_ID_RECORD),
+                    (WIRE_ID_SECTION, PROGBITS, &WIRE_ID_RECORD),
+                ]),
+                Err(ElfError::Duplicate),
+            ),
+            (
+                "short record",
+                elf(&[(WIRE_ID_SECTION, PROGBITS, &WIRE_ID_RECORD[..51])]),
+                Err(ElfError::BadRecord("the section is not 52 bytes")),
+            ),
+            (
+                "bad magic",
+                elf(&[(WIRE_ID_SECTION, PROGBITS, &magic)]),
+                Err(ElfError::BadRecord("wrong magic")),
+            ),
+            (
+                "nobits",
+                elf(&[(WIRE_ID_SECTION, 8, &WIRE_ID_RECORD)]),
+                Err(ElfError::BadRecord("the section holds no bytes (SHT_NOBITS)")),
+            ),
+            ("cut at 3", good[..3].to_vec(), Err(ElfError::Malformed("not an ELF file"))),
+            (
+                "cut at 10",
+                good[..10].to_vec(),
+                Err(ElfError::Malformed("truncated header")),
+            ),
+            (
+                "cut last byte",
+                good[..good.len() - 1].to_vec(),
+                Err(ElfError::Malformed("section header out of range")),
+            ),
+            (
+                "ELFCLASS32",
+                edit(4, &[1]),
+                Err(ElfError::Malformed("not ELFCLASS64")),
+            ),
+            (
+                "big-endian",
+                edit(5, &[2]),
+                Err(ElfError::Malformed("not little-endian")),
+            ),
+            (
+                "section header size 40",
+                edit(0x3a, &40u16.to_le_bytes()),
+                Err(ElfError::Malformed("section header size is not 64")),
+            ),
+            (
+                "extended numbering",
+                edit(0x3c, &0u16.to_le_bytes()),
+                Err(ElfError::Malformed("extended section numbering is not supported")),
+            ),
+            (
+                "name table index out of range",
+                edit(0x3e, &9u16.to_le_bytes()),
+                Err(ElfError::Malformed("section name table index out of range")),
+            ),
+            (
+                "section header offset overflows",
+                edit(0x28, &u64::MAX.to_le_bytes()),
+                Err(ElfError::Malformed("section header offset out of range")),
+            ),
+            (
+                "section header offset at 2^63",
+                edit(0x28, &(1u64 << 63).to_le_bytes()),
+                Err(ElfError::Malformed("section header out of range")),
+            ),
+            (
+                "section end overflows",
+                edit(wire_header + 0x20, &u64::MAX.to_le_bytes()),
+                Err(ElfError::Malformed("section end overflows")),
+            ),
+            (
+                "section out of range",
+                edit(wire_header + 0x20, &4096u64.to_le_bytes()),
+                Err(ElfError::Malformed("section out of range")),
+            ),
+            (
+                "section name out of range",
+                edit(wire_header, &9999u32.to_le_bytes()),
+                Err(ElfError::Malformed("section name out of range")),
+            ),
+            (
+                "unterminated section name",
+                edit(64 + WIRE_ID_LEN + 28, b"x"),
+                Err(ElfError::Malformed("unterminated section name")),
+            ),
+        ];
+        for (name, bytes, expected) in fixtures {
+            let path = scratch.0.join("fixture.so");
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(wire_id_of(&bytes), expected.clone(), "{name}: slice outcome");
+            assert_eq!(file_outcome(&path), expected, "{name}: file outcome");
         }
     }
 }
