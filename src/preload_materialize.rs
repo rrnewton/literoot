@@ -215,18 +215,6 @@ fn unique() -> String {
     )
 }
 
-/// Read at most `cap` bytes; more is an error.
-fn read_capped(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(cap.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > cap {
-        return Err(io::Error::other(format!("larger than {cap} bytes")));
-    }
-    Ok(bytes)
-}
-
 /// The preload for this launch, as the canonical path to hand to the
 /// launcher.
 pub fn select(flavour: Flavour) -> Result<PathBuf, Refusal> {
@@ -262,13 +250,22 @@ pub(crate) fn cache_candidates(xdg: Option<OsString>, home: Option<OsString>) ->
     candidates
 }
 
-/// Admit a user-supplied preload by its stamp. The file is read once, into
-/// memory, and never written.
+/// Admit a user-supplied preload by its stamp. Only the stamp region
+/// is read (see `preload_stamp::parse_file`); there is no size limit,
+/// and the file is never written. A file that cannot be read refuses
+/// as missing, and a missing or malformed stamp region refuses as a
+/// stamp mismatch, each by name.
 pub(crate) fn admit_user(path: &Path, flavour: Flavour, hooks: &Hooks) -> Result<PathBuf, Refusal> {
-    let bytes = read_capped(path, preload_stamp::MAX_FILE)
+    let file = File::open(path)
         .map_err(|e| refuse(MISSING, format!("{}: {e}; {MISSING_HINT}", path.display())))?;
-    let stamp = preload_stamp::parse(&bytes)
-        .map_err(|why| refuse(STAMP, format!("{}: {why}", path.display())))?;
+    let stamp = preload_stamp::parse_file(&file).map_err(|e| match e {
+        preload_stamp::ReadStampError::Io(e) => {
+            refuse(MISSING, format!("{}: {e}; {MISSING_HINT}", path.display()))
+        }
+        preload_stamp::ReadStampError::Malformed(why) => {
+            refuse(STAMP, format!("{}: {why}", path.display()))
+        }
+    })?;
     preload_stamp::check(&stamp, PROTOCOL_VERSION, flavour.stamp())
         .map_err(|why| refuse(STAMP, format!("{}: {why}", path.display())))?;
     let canonical = path
@@ -919,6 +916,92 @@ mod tests {
         );
         assert!(r.detail.unwrap().contains("flavour"));
         assert_eq!(std::fs::read(&path).unwrap(), before, "the user file is never written");
+    }
+
+    /// Write `note` as a user preload larger than the old 64 MiB cap:
+    /// the ELF stub at the front, then a sparse tail. The format
+    /// allows the hole — the PT_NOTE segment covers only the note,
+    /// so the trailing bytes are never part of the stamp region —
+    /// and `set_len` leaves them unallocated where the filesystem
+    /// can.
+    fn sparse_preload_over_old_cap(dir: &Path, note: &[u8]) -> PathBuf {
+        const OLD_CAP: u64 = 64 * 1024 * 1024;
+        let path = dir.join("user-preload.so");
+        std::fs::write(&path, elf_with_note(note)).unwrap();
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(OLD_CAP + 4096).unwrap();
+        assert!(
+            std::fs::metadata(&path).unwrap().len() > OLD_CAP,
+            "the fixture is over the old cap"
+        );
+        path
+    }
+
+    /// A preload over the old 64 MiB whole-file cap is admitted by
+    /// its stamp: size alone never refuses. (The cap refused the
+    /// product's own debug preload before its stamp was parsed.) The
+    /// final probe still runs, stubbed here by SEAMS.
+    #[test]
+    fn preload_over_old_cap_is_admitted_by_its_stamp() {
+        let scratch = Scratch::new("over-cap");
+        let note = preload_stamp::note_bytes(PROTOCOL_VERSION, preload_stamp::FLAVOUR_LITEINST);
+        let path = sparse_preload_over_old_cap(&scratch.0, &note);
+        let canonical = path.canonicalize().unwrap();
+        assert_eq!(admit_user(&path, Flavour::Liteinst, &SEAMS).unwrap(), canonical);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            64 * 1024 * 1024 + 4096,
+            "the user file is never written"
+        );
+    }
+
+    /// A preload over the old cap with a bad stamp still refuses by
+    /// name: removing the size limit removes no stamp check. A wrong
+    /// protocol_version, a corrupted descriptor magic, and a missing
+    /// stamp note each refuse as a stamp mismatch, never as a size
+    /// or readability failure.
+    #[test]
+    fn preload_over_old_cap_with_bad_stamp_is_refused() {
+        let scratch = Scratch::new("over-cap-bad-stamp");
+
+        let wrong_protocol =
+            preload_stamp::note_bytes(PROTOCOL_VERSION ^ 1, preload_stamp::FLAVOUR_LITEINST);
+        let path = sparse_preload_over_old_cap(&scratch.0, &wrong_protocol);
+        let r = assert_refusal(
+            admit_user(&path, Flavour::Liteinst, &SEAMS),
+            "preload_stamp",
+            "preload stamp mismatch: rebuild the preload",
+        );
+        assert!(
+            r.detail.unwrap().contains("protocol_version differs"),
+            "refused for its stamp, not its size"
+        );
+
+        let mut bad_magic =
+            preload_stamp::note_bytes(PROTOCOL_VERSION, preload_stamp::FLAVOUR_LITEINST);
+        bad_magic[24] = b'X';
+        let path = sparse_preload_over_old_cap(&scratch.0, &bad_magic);
+        let r = assert_refusal(
+            admit_user(&path, Flavour::Liteinst, &SEAMS),
+            "preload_stamp",
+            "preload stamp mismatch: rebuild the preload",
+        );
+        assert!(
+            r.detail.unwrap().contains("stamp magic differs"),
+            "a malformed stamp region refuses by name"
+        );
+
+        let no_stamp = [0u8; preload_stamp::NOTE_LEN];
+        let path = sparse_preload_over_old_cap(&scratch.0, &no_stamp);
+        let r = assert_refusal(
+            admit_user(&path, Flavour::Liteinst, &SEAMS),
+            "preload_stamp",
+            "preload stamp mismatch: rebuild the preload",
+        );
+        assert!(
+            r.detail.unwrap().contains("no literoot stamp note"),
+            "a missing stamp note refuses by name"
+        );
     }
 
     static INSIDE: AtomicBool = AtomicBool::new(false);
