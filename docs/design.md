@@ -744,18 +744,26 @@ Known limits:
 - **Own environ, maps, smaps and the rest show host values**: launcher variables such as LD_PRELOAD with host paths,
   the shared-record and probe descriptors, and the host paths of mapped files. Rewriting them is outside fix 4
   (§4.5).
-- **RESOLVE_* is passed through, and RESOLVE_IN_ROOT re-roots.** openat2's open_how goes to the kernel unchanged,
-  with literoot's absolute host path. Under RESOLVE_IN_ROOT the kernel resolves an absolute name from the dirfd (or
-  the cwd for AT_FDCWD): path_init skips the root jump for LOOKUP_IN_ROOT and roots the walk at the dirfd
-  (fs/namei.c:2714-2715 and :2767 at v7.1.3). So the kernel can open a different entry from the one literoot
-  judged. The concrete case: with `-r /` (the default rootfs), D a descriptor on `/proc`, and P another process,
-  `openat2(D, "/P/environ", {resolve = RESOLVE_IN_ROOT})` is judged as the ordinary `/P/environ` and opens
-  `/proc/P/environ`; the same holds for a dirfd on `/proc/P` with `"/environ"`, and for AT_FDCWD after
-  `chdir("/proc/P")`. Under RESOLVE_BENEATH the kernel refuses every absolute name with EXDEV (nd_jump_root,
-  fs/namei.c:1129-1130), and literoot injects an absolute host path, so every translated RESOLVE_BENEATH openat2,
-  relative names included, gives EXDEV where natively it can succeed. A cmdline literoot
-  synthesizes on ptrace is the exception: those bits are cleared in its rewritten call (§4.9.5). Emulating both in
-  literoot's walk (and injecting with AT_FDCWD and the flags cleared) is (2b)'s work.
+- **Scoped openat2 preserves eligible original anchors; translated fallbacks remain.** With RESOLVE_BENEATH or
+  RESOLVE_IN_ROOT, literoot injects the original call when the anchor's guest path is known from the dirfd or cwd,
+  its translated path names the same live directory, and neither its raw nor walked guest subtree has a strict
+  descendant bind or a synthesized proc entry to substitute. The pathname, dirfd, whole open_how and size stay
+  unchanged: the kernel enforces scoped resolution, NO_XDEV, NO_SYMLINKS, NO_MAGICLINKS, CACHED and argument errors.
+  An absolute RESOLVE_BENEATH call also goes unchanged to the kernel regardless of anchor eligibility; the kernel
+  returns EXDEV before examining the anchor (nd_jump_root, fs/namei.c:1129-1130 at v7.1.3).
+  Remaining cases retain existing routing: anchors at guest `/` (the synthesized `/proc` footprint),
+  unnamed cwd or stale/unrecoverable names, virtual placeholder descriptors, descendant binds and synthesized
+  proc subtrees. Where that routing translates a name, it injects an absolute host path with the original resolve bits.
+  Thus a translated
+  RESOLVE_BENEATH lookup, including a relative name, can still return EXDEV where native succeeds. Under
+  RESOLVE_IN_ROOT the kernel roots that absolute host name at the dirfd or AT_FDCWD's cwd (path_init,
+  fs/namei.c:2714-2715 and :2767), so it can open a different entry from the one literoot judged. For example, with
+  `-r /`, D on `/proc` and P another process, `openat2(D, "/P/environ", {resolve = RESOLVE_IN_ROOT})` is judged as
+  `/P/environ` and opens `/proc/P/environ`. The pre-existing synthesized-cmdline route on ptrace clears these bits
+  (§4.9.5).
+  The eligibility check reads the calling guest task's mountinfo; its existing proc classifiers still inspect
+  paths in the Tool's mount namespace, so guest-only proc mounts can remain invisible to classification.
+  Scoped lookup across substitutions and that namespace-visibility limitation remain follow-up work for (2b).
 - **A bind at a /proc magic path matches its spelling.** A bind at `/proc/self/root` (or another magic path) applies
   to that spelling, a guest-path prefix as in proot: the walk then classifies the bound directory, an ordinary one.
   `/proc/<own pid>/root` does not match it and is still procfs's link.
