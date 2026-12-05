@@ -256,8 +256,26 @@ pub(crate) fn cache_candidates(xdg: Option<OsString>, home: Option<OsString>) ->
 /// as missing, and a missing or malformed stamp region refuses as a
 /// stamp mismatch, each by name.
 pub(crate) fn admit_user(path: &Path, flavour: Flavour, hooks: &Hooks) -> Result<PathBuf, Refusal> {
-    let file = File::open(path)
+    // O_NONBLOCK, as in wire_id::check_preload: this admission runs
+    // first, and a plain open of a FIFO would block the launch
+    // before any check could refuse it. The guest's loader can only
+    // map a regular file (the final probe maps its first page), so
+    // a non-regular path can never be a working preload and refuses
+    // by name here, with one named answer on every filesystem.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
         .map_err(|e| refuse(MISSING, format!("{}: {e}; {MISSING_HINT}", path.display())))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| refuse(MISSING, format!("{}: {e}; {MISSING_HINT}", path.display())))?;
+    if !metadata.is_file() {
+        return Err(refuse(
+            MISSING,
+            format!("{}: not a regular file; {MISSING_HINT}", path.display()),
+        ));
+    }
     let stamp = preload_stamp::parse_file(&file).map_err(|e| match e {
         preload_stamp::ReadStampError::Io(e) => {
             refuse(MISSING, format!("{}: {e}; {MISSING_HINT}", path.display()))
@@ -1002,6 +1020,33 @@ mod tests {
             r.detail.unwrap().contains("no literoot stamp note"),
             "a missing stamp note refuses by name"
         );
+    }
+
+    /// A FIFO given as LITEROOT_PRELOAD refuses promptly by name
+    /// instead of blocking the launch on open: admission opens
+    /// with O_NONBLOCK and refuses a non-regular file before any
+    /// read. A directory and a character device refuse the same
+    /// way. (At the base this test hangs on the FIFO open; the
+    /// run bounds it and counts the stop as its RED evidence.)
+    #[test]
+    fn fifo_user_preload_is_refused_by_name() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let scratch = Scratch::new("fifo-preload");
+        let fifo = scratch.0.join("preload.fifo");
+        let cstr = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cstr.as_ptr(), 0o600) }, 0, "mkfifo");
+        for path in [fifo.as_path(), scratch.0.as_path(), Path::new("/dev/null")] {
+            let r = assert_refusal(
+                admit_user(path, Flavour::Liteinst, &SEAMS),
+                "preload_missing",
+                "LITEROOT_PRELOAD names no readable file",
+            );
+            assert!(
+                r.detail.unwrap().contains("not a regular file"),
+                "{path:?}: refused by name as non-regular"
+            );
+        }
     }
 
     static INSIDE: AtomicBool = AtomicBool::new(false);
