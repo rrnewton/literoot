@@ -125,11 +125,28 @@ static long unix_call(int do_bind, const char *path) {
     return r;
 }
 
+/* Also invoked natively from the host directory corresponding to
+ * /guest-cwd. Keep these exact calls shared by both modes: no pathname
+ * translation, substituted dirfd or reconstructed oracle arguments. */
+static void scoped_openat2_rows(void) {
+    struct how r = { O_RDONLY, 0, 0x08 };
+    res("openat2(c0,beneath)", syscall(SYS_openat2, AT_FDCWD, "/c0", &r, sizeof r));
+    res("openat2(long,beneath)", syscall(SYS_openat2, AT_FDCWD, "/long", &r, sizeof r));
+    r.resolve = 0x10;
+    res("openat2(c0,in root)", syscall(SYS_openat2, AT_FDCWD, "/c0", &r, sizeof r));
+    res("openat2(long,in root)", syscall(SYS_openat2, AT_FDCWD, "/long", &r, sizeof r));
+}
+
 int main(int argc, char **argv) {
     struct timespec omit[2] = { { 0, UTIME_OMIT }, { 0, UTIME_OMIT } };
     char handle[8 + 128];
     int mnt;
     char cwd[4096];
+
+    if (argc == 2 && strcmp(argv[1], "--scoped-openat2-native") == 0) {
+        scoped_openat2_rows();
+        return 0;
+    }
 
     /* Started with -w through a link: create relative to that cwd, and
      * bind a long relative name, which reaches the kernel as spelled only
@@ -204,12 +221,7 @@ int main(int argc, char **argv) {
      * RESOLVE_IN_ROOT from AT_FDCWD "/c0" and "/long" resolve inside the
      * cwd, /guest-cwd, where neither exists: ENOENT (2). RESOLVE_*
      * semantics are (2b)'s work, which changes these rows knowingly. */
-    struct how r = { O_RDONLY, 0, 0x08 };
-    res("openat2(c0,beneath)", syscall(SYS_openat2, AT_FDCWD, "/c0", &r, sizeof r));
-    res("openat2(long,beneath)", syscall(SYS_openat2, AT_FDCWD, "/long", &r, sizeof r));
-    r.resolve = 0x10;
-    res("openat2(c0,in root)", syscall(SYS_openat2, AT_FDCWD, "/c0", &r, sizeof r));
-    res("openat2(long,in root)", syscall(SYS_openat2, AT_FDCWD, "/long", &r, sizeof r));
+    scoped_openat2_rows();
     /* Creating flags: the check itself must create nothing. */
     struct how c = { O_CREAT | O_WRONLY, 0644, 0 };
     res("openat2(c0,creat)", syscall(SYS_openat2, AT_FDCWD, "/c0", &c, sizeof c));
@@ -581,6 +593,64 @@ fn calls_resolve_final_symlinks_through_the_guest_root() {
     std::thread::sleep(std::time::Duration::from_millis(20));
 
     let bind = |host: &Path, guest: &str| format!("{}:{guest}", host.display());
+
+    // Keep the paired evidence outside scratch: its normal cleanup below
+    // must not erase the native basis for any scoped-row expectation move.
+    let paired = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target/guest-root-follow-scoped")
+        .join(format!(
+            "run-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+    std::fs::create_dir_all(paired.parent().unwrap()).unwrap();
+    std::fs::create_dir(&paired).unwrap();
+    let native_cwd = root.join("guest-cwd");
+    assert!(!native_cwd.join("c0").exists());
+    assert!(!native_cwd.join("long").exists());
+    let cwd_meta = std::fs::metadata(&native_cwd).unwrap();
+    std::fs::write(
+        paired.join("anchor.txt"),
+        format!(
+            "guest=/guest-cwd host={} dev={} ino={} mode={:o}\n",
+            native_cwd.display(),
+            cwd_meta.dev(),
+            cwd_meta.ino(),
+            cwd_meta.mode()
+        ),
+    )
+    .unwrap();
+    let mut native_cmd = Command::new(root.join("bin/probe"));
+    native_cmd
+        .arg("--scoped-openat2-native")
+        .current_dir(&native_cwd);
+    std::fs::write(paired.join("native.command"), format!("{native_cmd:?}\n")).unwrap();
+    let native = run_bounded(native_cmd, "native scoped openat2 oracle");
+    std::fs::write(paired.join("native.stdout"), &native.stdout).unwrap();
+    std::fs::write(paired.join("native.stderr"), &native.stderr).unwrap();
+    std::fs::write(paired.join("native.status"), format!("{}\n", native.status)).unwrap();
+    eprintln!("guest-root scoped openat2 evidence: {}", paired.display());
+    assert!(native.status.success(), "native scoped oracle: {native:?}");
+    assert!(native.stderr.is_empty(), "native scoped oracle: {native:?}");
+    let native_rows: Vec<String> = String::from_utf8(native.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        native_rows,
+        [
+            "openat2(c0,beneath) -1 errno 18",
+            "openat2(long,beneath) -1 errno 18",
+            "openat2(c0,in root) -1 errno 2",
+            "openat2(long,in root) -1 errno 2",
+        ],
+        "native scoped oracle must collect exactly these four rows"
+    );
+
     let mut cmd = Command::new(literoot_bin());
     cmd.arg("-r")
         .arg(&root)
@@ -591,7 +661,11 @@ fn calls_resolve_final_symlinks_through_the_guest_root() {
         .arg("-w")
         .arg("/guest-cwd")
         .arg("/bin/probe");
+    std::fs::write(paired.join("traced.command"), format!("{cmd:?}\n")).unwrap();
     let out = run_bounded(cmd, "probe");
+    std::fs::write(paired.join("traced.stdout"), &out.stdout).unwrap();
+    std::fs::write(paired.join("traced.stderr"), &out.stderr).unwrap();
+    std::fs::write(paired.join("traced.status"), format!("{}\n", out.status)).unwrap();
     assert!(out.status.success(), "probe: {out:?}");
     let got: Vec<String> = String::from_utf8(out.stdout)
         .unwrap()
