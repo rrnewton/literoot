@@ -196,6 +196,17 @@ impl Source for FileSource<'_> {
     }
 
     fn read_at(&self, at: u64, buf: &mut [u8]) -> Result<bool, ReadStampError> {
+        // Bounds first: an offset at or past 2^63 is not a valid pread
+        // offset and would fail EINVAL, which the caller would refuse
+        // as an unreadable file. A read that cannot lie within the
+        // file is out of range, exactly as a slice read past the end
+        // is, so both paths name it with the same structural reason.
+        let Some(end) = at.checked_add(buf.len() as u64) else {
+            return Ok(false);
+        };
+        if end > self.len {
+            return Ok(false);
+        }
         match self.file.read_exact_at(buf, at) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
@@ -240,16 +251,31 @@ pub fn parse(bytes: &[u8]) -> Result<Stamp, String> {
 /// arithmetic, never read. All offsets are checked against the
 /// file's length with checked arithmetic, and a missing or malformed
 /// region fails with the same named reason [`parse`] gives for the
-/// same bytes.
+/// same bytes. A directory refuses as an I/O error, as it did when
+/// the whole file was read: its length is filesystem-dependent
+/// (under 64 bytes for an empty directory on tmpfs or btrfs, 4096
+/// on ext4), so it is probed with a real read and the operating
+/// system's EISDIR stands, rather than a size test classifying it
+/// by filesystem.
 pub fn parse_file(file: &File) -> Result<Stamp, ReadStampError> {
-    let len = file.metadata().map_err(ReadStampError::Io)?.len();
-    parse_source(&FileSource { file, len })
+    let metadata = file.metadata().map_err(ReadStampError::Io)?;
+    if metadata.is_dir() {
+        let mut byte = [0u8; 1];
+        file.read_exact_at(&mut byte, 0)
+            .map_err(ReadStampError::Io)?;
+    }
+    parse_source(&FileSource {
+        file,
+        len: metadata.len(),
+    })
 }
 
 fn parse_source<S: Source>(src: &S) -> Result<Stamp, ReadStampError> {
-    if src.file_len() < 64 {
-        return Err(malformed("not an ELF file"));
-    }
+    // No length precheck: the header read returning false covers a
+    // file shorter than 64 bytes, on both paths, with the same
+    // reason. (Directories never reach here as short files:
+    // parse_file probes them first, so their refusal does not
+    // depend on a filesystem's directory size.)
     let mut header = [0u8; 64];
     if !src.read_at(0, &mut header)? || header[0..4] != b"\x7fELF"[..] {
         return Err(malformed("not an ELF file"));
@@ -357,7 +383,7 @@ fn parse_source<S: Source>(src: &S) -> Result<Stamp, ReadStampError> {
     }
     match (found_count, first) {
         (0, _) => Err(malformed("no literoot stamp note")),
-        (1, Some(Found::Desc(desc))) => decode(&desc).map_err(|why| malformed(why)),
+        (1, Some(Found::Desc(desc))) => decode(&desc).map_err(malformed),
         (1, Some(Found::WrongLen(n))) => Err(malformed(format!(
             "stamp descriptor is {n} bytes, expected {DESC_LEN}"
         ))),
@@ -505,4 +531,215 @@ pub fn check_lock_agreement(root: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::os::unix::fs::FileExt as _;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+
+    /// A fresh directory under the temporary directory, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Scratch {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "literoot-stamp-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn elf_header(phoff: u64, phentsize: u16, phnum: u16) -> [u8; 64] {
+        let mut header = [0u8; 64];
+        header[0..4].copy_from_slice(b"\x7fELF");
+        header[4] = 2; // ELFCLASS64
+        header[5] = 1; // ELFDATA2LSB
+        header[6] = 1; // EV_CURRENT
+        header[0x20..0x28].copy_from_slice(&phoff.to_le_bytes());
+        header[0x36..0x38].copy_from_slice(&phentsize.to_le_bytes());
+        header[0x38..0x3a].copy_from_slice(&phnum.to_le_bytes());
+        header
+    }
+
+    fn note_phdr(p_offset: u64, p_filesz: u64) -> [u8; 56] {
+        let mut phdr = [0u8; 56];
+        phdr[0..4].copy_from_slice(&4u32.to_le_bytes()); // PT_NOTE
+        phdr[8..16].copy_from_slice(&p_offset.to_le_bytes());
+        phdr[32..40].copy_from_slice(&p_filesz.to_le_bytes());
+        phdr
+    }
+
+    /// An ELF stub whose single PT_NOTE segment holds `segment` at
+    /// `segment_at` (at least 120, past the header and program header).
+    fn elf_with_segment(segment: &[u8], segment_at: usize) -> Vec<u8> {
+        let mut elf = vec![0u8; segment_at + segment.len()];
+        elf[..64].copy_from_slice(&elf_header(64, 56, 1));
+        elf[64..120].copy_from_slice(&note_phdr(segment_at as u64, segment.len() as u64));
+        elf[segment_at..].copy_from_slice(segment);
+        elf
+    }
+
+    /// A `Source` wrapper counting the bytes its successful reads
+    /// transferred.
+    struct Counting<S> {
+        inner: S,
+        read: Cell<usize>,
+    }
+
+    impl<S: Source> Source for Counting<S> {
+        fn file_len(&self) -> u64 {
+            self.inner.file_len()
+        }
+
+        fn read_at(&self, at: u64, buf: &mut [u8]) -> Result<bool, ReadStampError> {
+            let ok = self.inner.read_at(at, buf)?;
+            if ok {
+                self.read.set(self.read.get() + buf.len());
+            }
+            Ok(ok)
+        }
+    }
+
+    /// Only the stamp region is read: on a sparse preload larger than
+    /// the old 64 MiB cap, with its note past the cap rather than at
+    /// the front, the parser transfers exactly the region's 126
+    /// bytes — 64 header, 4 type, 8 offset, 8 size, 12 note header,
+    /// 9 name, 21 descriptor — and nothing of the gap or the tail.
+    #[test]
+    fn parse_file_reads_only_the_stamp_region() {
+        const OLD_CAP: u64 = 64 * 1024 * 1024;
+        let scratch = Scratch::new("stamp-region");
+        let path = scratch.0.join("preload.so");
+        let note = note_bytes(0x1122_3344, FLAVOUR_LITEINST);
+        let note_at = OLD_CAP;
+        let mut head = vec![0u8; 120];
+        head[..64].copy_from_slice(&elf_header(64, 56, 1));
+        head[64..120].copy_from_slice(&note_phdr(note_at, note.len() as u64));
+        std::fs::write(&path, &head).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(note_at + note.len() as u64 + 4096).unwrap();
+        file.write_all_at(&note, note_at).unwrap();
+        drop(file);
+
+        let file = File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        assert!(len > OLD_CAP, "the fixture is over the old cap: {len}");
+        let counting = Counting {
+            inner: FileSource { file: &file, len },
+            read: Cell::new(0),
+        };
+        let stamp = parse_source(&counting).unwrap();
+        assert_eq!(
+            stamp,
+            Stamp {
+                stamp_version: STAMP_VERSION,
+                protocol_version: 0x1122_3344,
+                flavour: FLAVOUR_LITEINST,
+            }
+        );
+        assert_eq!(counting.read.get(), 126, "only stamp-region bytes are read");
+        assert!(counting.read.get() < 512, "far under any whole-file read");
+        assert_eq!(parse_file(&file).unwrap(), stamp, "the public path agrees");
+    }
+
+    fn file_outcome(path: &Path) -> Result<Stamp, String> {
+        let file = File::open(path).unwrap();
+        match parse_file(&file) {
+            Ok(stamp) => Ok(stamp),
+            Err(ReadStampError::Malformed(why)) => Err(why),
+            Err(ReadStampError::Io(e)) => Err(format!("io: {e}")),
+        }
+    }
+
+    /// The slice parser and the file parser are one core: on valid
+    /// and malformed fixtures alike they return identical outcomes,
+    /// including the program-header offset at 2^63, which a pread
+    /// would refuse with EINVAL if the file path reached it
+    /// unchecked.
+    #[test]
+    fn parse_and_parse_file_agree_on_malformed_fixtures() {
+        let scratch = Scratch::new("differential");
+        let valid_note = note_bytes(0x1122_3344, FLAVOUR_LITEINST);
+        let valid = Stamp {
+            stamp_version: STAMP_VERSION,
+            protocol_version: 0x1122_3344,
+            flavour: FLAVOUR_LITEINST,
+        };
+        let mut duplicate = valid_note.to_vec();
+        duplicate.extend_from_slice(&valid_note);
+        let mut wrong_len = valid_note;
+        wrong_len[4..8].copy_from_slice(&20u32.to_le_bytes());
+        let mut truncated = valid_note;
+        truncated[4..8].copy_from_slice(&1000u32.to_le_bytes());
+        let fixtures: Vec<(&str, Vec<u8>, Result<Stamp, String>)> = vec![
+            ("valid", elf_with_segment(&valid_note, 120), Ok(valid)),
+            (
+                "duplicate note",
+                elf_with_segment(&duplicate, 120),
+                Err("2 literoot stamp notes (exactly one is allowed)".into()),
+            ),
+            (
+                "wrong descriptor length",
+                elf_with_segment(&wrong_len, 120),
+                Err("stamp descriptor is 20 bytes, expected 21".into()),
+            ),
+            (
+                "truncated note",
+                elf_with_segment(&truncated, 120),
+                Err("truncated note".into()),
+            ),
+            (
+                "program header offset at 2^63",
+                elf_header(1u64 << 63, 56, 1).to_vec(),
+                Err("program header out of bounds".into()),
+            ),
+            (
+                "program header offset past the file",
+                elf_header(4096, 56, 1).to_vec(),
+                Err("program header out of bounds".into()),
+            ),
+            (
+                "short file",
+                b"\x7fELF".to_vec(),
+                Err("not an ELF file".into()),
+            ),
+        ];
+        for (name, bytes, expected) in fixtures {
+            let path = scratch.0.join("fixture.so");
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(parse(&bytes), expected.clone(), "{name}: slice outcome");
+            assert_eq!(file_outcome(&path), expected, "{name}: file outcome");
+        }
+    }
+
+    /// A directory refuses as an I/O error, whatever its
+    /// filesystem's directory size: the refusal must not depend on
+    /// whether the directory's length happens to reach 64 bytes.
+    #[test]
+    fn parse_file_refuses_a_directory_as_io() {
+        let scratch = Scratch::new("directory");
+        let file = File::open(&scratch.0).unwrap();
+        match parse_file(&file) {
+            Err(ReadStampError::Io(e)) => {
+                assert_eq!(e.kind(), io::ErrorKind::IsADirectory, "{e}");
+            }
+            other => panic!("expected an I/O refusal for a directory, got {other:?}"),
+        }
+    }
 }
