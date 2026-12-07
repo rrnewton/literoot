@@ -21,11 +21,23 @@
 //! Cargo.lock, and a layout constant. Any edit to one of those files,
 //! comments included, changes it; a separately built preload must then be
 //! rebuilt, or it refuses by name.
+//!
+//! Reading never needs the whole file: the stamp lives in a PT_NOTE
+//! segment, so [`parse_file`] reads only the stamp region — the 64-byte
+//! ELF header, the program-header fields that locate PT_NOTE segments,
+//! each note's 12-byte header, and the one matching note's name and
+//! descriptor. File size is never a refusal: a preload is admitted or
+//! refused by its stamp, not by how large the rest of the file is. A
+//! missing or malformed stamp region refuses by name, with the same
+//! reasons [`parse`] gives for the same bytes.
 
 // Each includer uses its own subset.
 #![allow(dead_code)]
 
 use std::fmt::Write as _;
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::FileExt as _;
 use std::path::Path;
 
 use sha2::Digest;
@@ -47,8 +59,6 @@ pub const FLAVOUR_TRAPHOST: u32 = 2;
 pub const DESC_LEN: usize = 9 + 4 + 4 + 4;
 /// Whole note: 12-byte header, name padded to 12, descriptor padded to 24.
 pub const NOTE_LEN: usize = 12 + 12 + 24;
-/// Cap on any preload file read for its stamp.
-pub const MAX_FILE: u64 = 64 * 1024 * 1024;
 /// Bootstrap and tool-data layout version. Any layout change bumps it.
 pub const LAYOUT: &[u8] = b"LAYOUT_V1";
 /// The fixed file set, the same on both sides regardless of features,
@@ -115,80 +125,271 @@ fn rd_u32(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(s.try_into().ok()?))
 }
 
-fn rd_u64(b: &[u8], at: usize) -> Option<usize> {
+fn rd_u64(b: &[u8], at: usize) -> Option<u64> {
     let s = b.get(at..at.checked_add(8)?)?;
-    usize::try_from(u64::from_le_bytes(s.try_into().ok()?)).ok()
+    Some(u64::from_le_bytes(s.try_into().ok()?))
 }
 
-fn align4(n: usize) -> Option<usize> {
+fn align4(n: u64) -> Option<u64> {
     Some(n.checked_add(3)? & !3)
 }
 
-/// Parse the stamp from a whole file's bytes. Every offset and length is
-/// checked against the file with checked arithmetic; any failure is an
-/// error, never a panic, and nothing is loaded or executed.
+/// Why reading a stamp from a file failed.
+#[derive(Debug)]
+pub enum ReadStampError {
+    /// The file could not be read: an I/O error getting its length or
+    /// reading the stamp region. The caller refuses this as a missing
+    /// or unreadable preload, as it did when the whole file was read.
+    Io(io::Error),
+    /// The stamp region is missing or malformed. The reason is the one
+    /// [`parse`] gives for the same bytes: a concrete correctness
+    /// failure (not an ELF file, no stamp note, a truncated or
+    /// duplicate note, an unknown stamp version), never a size limit.
+    Malformed(String),
+}
+
+fn malformed(why: impl Into<String>) -> ReadStampError {
+    ReadStampError::Malformed(why.into())
+}
+
+/// The bytes a stamp parse may read: a file length, and bounded reads
+/// at absolute offsets. A read past the end is `Ok(false)`, not an
+/// error, so the parser names it exactly as it names a truncated
+/// slice.
+trait Source {
+    fn file_len(&self) -> u64;
+    fn read_at(&self, at: u64, buf: &mut [u8]) -> Result<bool, ReadStampError>;
+}
+
+struct SliceSource<'a>(&'a [u8]);
+
+impl Source for SliceSource<'_> {
+    fn file_len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_at(&self, at: u64, buf: &mut [u8]) -> Result<bool, ReadStampError> {
+        let Some(start) = usize::try_from(at).ok() else {
+            return Ok(false);
+        };
+        let Some(end) = start.checked_add(buf.len()) else {
+            return Ok(false);
+        };
+        match self.0.get(start..end) {
+            Some(bytes) => {
+                buf.copy_from_slice(bytes);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+}
+
+struct FileSource<'a> {
+    file: &'a File,
+    len: u64,
+}
+
+impl Source for FileSource<'_> {
+    fn file_len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&self, at: u64, buf: &mut [u8]) -> Result<bool, ReadStampError> {
+        // Bounds first: an offset at or past 2^63 is not a valid pread
+        // offset and would fail EINVAL, which the caller would refuse
+        // as an unreadable file. A read that cannot lie within the
+        // file is out of range, exactly as a slice read past the end
+        // is, so both paths name it with the same structural reason.
+        let Some(end) = at.checked_add(buf.len() as u64) else {
+            return Ok(false);
+        };
+        if end > self.len {
+            return Ok(false);
+        }
+        match self.file.read_exact_at(buf, at) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+            Err(e) => Err(ReadStampError::Io(e)),
+        }
+    }
+}
+
+/// The first matching note found: its descriptor, when the descriptor
+/// has the stamp's length, else that length. Later matches only
+/// count, so a file full of stamp notes costs no more memory than a
+/// file with one.
+enum Found {
+    Desc([u8; DESC_LEN]),
+    WrongLen(u64),
+}
+
+/// Parse the stamp from a whole file's bytes, for a caller that
+/// already holds them (the root build script, over the blob it
+/// embeds). Every offset and length is checked with checked
+/// arithmetic; any failure is an error, never a panic, and nothing is
+/// loaded or executed.
 pub fn parse(bytes: &[u8]) -> Result<Stamp, String> {
-    if bytes.len() < 64 || bytes[0..4] != b"\x7fELF"[..] {
-        return Err("not an ELF file".into());
+    parse_source(&SliceSource(bytes)).map_err(|e| match e {
+        ReadStampError::Malformed(why) => why,
+        ReadStampError::Io(e) => e.to_string(),
+    })
+}
+
+/// Parse the stamp from a file, reading only the stamp region: the
+/// 64-byte ELF header, then for each program header its type (and,
+/// for a PT_NOTE header, its segment offset and size), then each
+/// note's 12-byte header, then the matching note's name and 21-byte
+/// descriptor. Everything else in the file — code, data, debug
+/// info, padding, however many megabytes — is never read, so no file
+/// size refuses here. The reads are bounded by the ELF structures
+/// that locate the stamp, not by the file's size: 64 bytes, at most
+/// 20 per program header (a u16 count, so at most 65535 of them),
+/// and per note its 12-byte header plus, for a note carrying the
+/// stamp's type and name length, its 9-byte name and, for the first
+/// match, its descriptor; a note's other bytes are skipped by
+/// arithmetic, never read. All offsets are checked against the
+/// file's length with checked arithmetic, and a missing or malformed
+/// region fails with the same named reason [`parse`] gives for the
+/// same bytes. A directory refuses as an I/O error, as it did when
+/// the whole file was read: its length is filesystem-dependent
+/// (under 64 bytes for an empty directory on tmpfs or btrfs, 4096
+/// on ext4), so it is probed with a real read and the operating
+/// system's EISDIR stands, rather than a size test classifying it
+/// by filesystem.
+pub fn parse_file(file: &File) -> Result<Stamp, ReadStampError> {
+    let metadata = file.metadata().map_err(ReadStampError::Io)?;
+    if metadata.is_dir() {
+        let mut byte = [0u8; 1];
+        file.read_exact_at(&mut byte, 0)
+            .map_err(ReadStampError::Io)?;
     }
-    if bytes[4] != 2 || bytes[5] != 1 {
-        return Err("not a 64-bit little-endian ELF file".into());
+    parse_source(&FileSource {
+        file,
+        len: metadata.len(),
+    })
+}
+
+fn parse_source<S: Source>(src: &S) -> Result<Stamp, ReadStampError> {
+    // No length precheck: the header read returning false covers a
+    // file shorter than 64 bytes, on both paths, with the same
+    // reason. (Directories never reach here as short files:
+    // parse_file probes them first, so their refusal does not
+    // depend on a filesystem's directory size.)
+    let mut header = [0u8; 64];
+    if !src.read_at(0, &mut header)? || header[0..4] != b"\x7fELF"[..] {
+        return Err(malformed("not an ELF file"));
     }
-    let phoff = rd_u64(bytes, 0x20).ok_or("program header offset out of range")?;
-    let phentsize = usize::from(rd_u16(bytes, 0x36).ok_or("truncated ELF header")?);
-    let phnum = usize::from(rd_u16(bytes, 0x38).ok_or("truncated ELF header")?);
+    if header[4] != 2 || header[5] != 1 {
+        return Err(malformed("not a 64-bit little-endian ELF file"));
+    }
+    let phoff = rd_u64(&header, 0x20)
+        .ok_or_else(|| malformed("program header offset out of range"))?;
+    let phentsize = u64::from(
+        rd_u16(&header, 0x36).ok_or_else(|| malformed("truncated ELF header"))?,
+    );
+    let phnum = u64::from(
+        rd_u16(&header, 0x38).ok_or_else(|| malformed("truncated ELF header"))?,
+    );
     if phnum > 0 && phentsize < 56 {
-        return Err("program header entries are too small".into());
+        return Err(malformed("program header entries are too small"));
     }
-    let mut found: Vec<&[u8]> = Vec::new();
+    let mut found_count: u64 = 0;
+    let mut first: Option<Found> = None;
     for i in 0..phnum {
         let off = i
             .checked_mul(phentsize)
             .and_then(|v| v.checked_add(phoff))
-            .ok_or("program header offset overflows")?;
-        let p_type = rd_u32(bytes, off).ok_or("program header out of bounds")?;
-        if p_type != 4 {
+            .ok_or_else(|| malformed("program header offset overflows"))?;
+        let mut word = [0u8; 4];
+        if !src.read_at(off, &mut word)? {
+            return Err(malformed("program header out of bounds"));
+        }
+        if u32::from_le_bytes(word) != 4 {
             continue;
         }
-        let p_offset = rd_u64(bytes, off.checked_add(8).ok_or("overflow")?)
-            .ok_or("note segment offset out of range")?;
-        let p_filesz = rd_u64(bytes, off.checked_add(32).ok_or("overflow")?)
-            .ok_or("note segment size out of range")?;
+        let mut field = [0u8; 8];
+        if !src.read_at(
+            off.checked_add(8).ok_or_else(|| malformed("overflow"))?,
+            &mut field,
+        )? {
+            return Err(malformed("note segment offset out of range"));
+        }
+        let p_offset = u64::from_le_bytes(field);
+        if !src.read_at(
+            off.checked_add(32).ok_or_else(|| malformed("overflow"))?,
+            &mut field,
+        )? {
+            return Err(malformed("note segment size out of range"));
+        }
+        let p_filesz = u64::from_le_bytes(field);
         let end = p_offset
             .checked_add(p_filesz)
-            .ok_or("note segment overflows")?;
-        if end > bytes.len() {
-            return Err("note segment out of bounds".into());
+            .ok_or_else(|| malformed("note segment overflows"))?;
+        if end > src.file_len() {
+            return Err(malformed("note segment out of bounds"));
         }
         let mut pos = p_offset;
         while pos.checked_add(12).is_some_and(|header_end| header_end <= end) {
-            let namesz = rd_u32(bytes, pos).ok_or("truncated note")? as usize;
-            let descsz = rd_u32(bytes, pos + 4).ok_or("truncated note")? as usize;
-            let ntype = rd_u32(bytes, pos + 8).ok_or("truncated note")?;
-            let name_start = pos + 12;
-            let name_end = name_start.checked_add(namesz).ok_or("note overflows")?;
-            let desc_start = name_start
-                .checked_add(align4(namesz).ok_or("note overflows")?)
-                .ok_or("note overflows")?;
-            let desc_end = desc_start.checked_add(descsz).ok_or("note overflows")?;
-            if name_end > end || desc_end > end {
-                return Err("truncated note".into());
+            let mut note_header = [0u8; 12];
+            if !src.read_at(pos, &mut note_header)? {
+                return Err(malformed("truncated note"));
             }
-            if ntype == NOTE_TYPE && bytes[name_start..name_end] == NOTE_NAME[..] {
-                found.push(&bytes[desc_start..desc_end]);
+            let namesz = u64::from(
+                rd_u32(&note_header, 0).ok_or_else(|| malformed("truncated note"))?,
+            );
+            let descsz = u64::from(
+                rd_u32(&note_header, 4).ok_or_else(|| malformed("truncated note"))?,
+            );
+            let ntype =
+                rd_u32(&note_header, 8).ok_or_else(|| malformed("truncated note"))?;
+            let name_start = pos + 12;
+            let name_end = name_start
+                .checked_add(namesz)
+                .ok_or_else(|| malformed("note overflows"))?;
+            let desc_start = name_start
+                .checked_add(align4(namesz).ok_or_else(|| malformed("note overflows"))?)
+                .ok_or_else(|| malformed("note overflows"))?;
+            let desc_end = desc_start
+                .checked_add(descsz)
+                .ok_or_else(|| malformed("note overflows"))?;
+            if name_end > end || desc_end > end {
+                return Err(malformed("truncated note"));
+            }
+            if ntype == NOTE_TYPE && namesz == NOTE_NAME.len() as u64 {
+                let mut name = [0u8; 9];
+                if !src.read_at(name_start, &mut name)? {
+                    return Err(malformed("truncated note"));
+                }
+                if name[..] == NOTE_NAME[..] {
+                    found_count += 1;
+                    if first.is_none() {
+                        first = Some(if descsz == DESC_LEN as u64 {
+                            let mut desc = [0u8; DESC_LEN];
+                            if !src.read_at(desc_start, &mut desc)? {
+                                return Err(malformed("truncated note"));
+                            }
+                            Found::Desc(desc)
+                        } else {
+                            Found::WrongLen(descsz)
+                        });
+                    }
+                }
             }
             pos = desc_start
-                .checked_add(align4(descsz).ok_or("note overflows")?)
-                .ok_or("note overflows")?;
+                .checked_add(align4(descsz).ok_or_else(|| malformed("note overflows"))?)
+                .ok_or_else(|| malformed("note overflows"))?;
         }
     }
-    match found.as_slice() {
-        [] => Err("no literoot stamp note".into()),
-        [desc] => decode(desc),
-        _ => Err(format!(
-            "{} literoot stamp notes (exactly one is allowed)",
-            found.len()
-        )),
+    match (found_count, first) {
+        (0, _) => Err(malformed("no literoot stamp note")),
+        (1, Some(Found::Desc(desc))) => decode(&desc).map_err(malformed),
+        (1, Some(Found::WrongLen(n))) => Err(malformed(format!(
+            "stamp descriptor is {n} bytes, expected {DESC_LEN}"
+        ))),
+        (n, _) => Err(malformed(format!(
+            "{n} literoot stamp notes (exactly one is allowed)"
+        ))),
     }
 }
 
@@ -330,4 +531,215 @@ pub fn check_lock_agreement(root: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::os::unix::fs::FileExt as _;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+
+    /// A fresh directory under the temporary directory, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Scratch {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "literoot-stamp-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn elf_header(phoff: u64, phentsize: u16, phnum: u16) -> [u8; 64] {
+        let mut header = [0u8; 64];
+        header[0..4].copy_from_slice(b"\x7fELF");
+        header[4] = 2; // ELFCLASS64
+        header[5] = 1; // ELFDATA2LSB
+        header[6] = 1; // EV_CURRENT
+        header[0x20..0x28].copy_from_slice(&phoff.to_le_bytes());
+        header[0x36..0x38].copy_from_slice(&phentsize.to_le_bytes());
+        header[0x38..0x3a].copy_from_slice(&phnum.to_le_bytes());
+        header
+    }
+
+    fn note_phdr(p_offset: u64, p_filesz: u64) -> [u8; 56] {
+        let mut phdr = [0u8; 56];
+        phdr[0..4].copy_from_slice(&4u32.to_le_bytes()); // PT_NOTE
+        phdr[8..16].copy_from_slice(&p_offset.to_le_bytes());
+        phdr[32..40].copy_from_slice(&p_filesz.to_le_bytes());
+        phdr
+    }
+
+    /// An ELF stub whose single PT_NOTE segment holds `segment` at
+    /// `segment_at` (at least 120, past the header and program header).
+    fn elf_with_segment(segment: &[u8], segment_at: usize) -> Vec<u8> {
+        let mut elf = vec![0u8; segment_at + segment.len()];
+        elf[..64].copy_from_slice(&elf_header(64, 56, 1));
+        elf[64..120].copy_from_slice(&note_phdr(segment_at as u64, segment.len() as u64));
+        elf[segment_at..].copy_from_slice(segment);
+        elf
+    }
+
+    /// A `Source` wrapper counting the bytes its successful reads
+    /// transferred.
+    struct Counting<S> {
+        inner: S,
+        read: Cell<usize>,
+    }
+
+    impl<S: Source> Source for Counting<S> {
+        fn file_len(&self) -> u64 {
+            self.inner.file_len()
+        }
+
+        fn read_at(&self, at: u64, buf: &mut [u8]) -> Result<bool, ReadStampError> {
+            let ok = self.inner.read_at(at, buf)?;
+            if ok {
+                self.read.set(self.read.get() + buf.len());
+            }
+            Ok(ok)
+        }
+    }
+
+    /// Only the stamp region is read: on a sparse preload larger than
+    /// the old 64 MiB cap, with its note past the cap rather than at
+    /// the front, the parser transfers exactly the region's 126
+    /// bytes — 64 header, 4 type, 8 offset, 8 size, 12 note header,
+    /// 9 name, 21 descriptor — and nothing of the gap or the tail.
+    #[test]
+    fn parse_file_reads_only_the_stamp_region() {
+        const OLD_CAP: u64 = 64 * 1024 * 1024;
+        let scratch = Scratch::new("stamp-region");
+        let path = scratch.0.join("preload.so");
+        let note = note_bytes(0x1122_3344, FLAVOUR_LITEINST);
+        let note_at = OLD_CAP;
+        let mut head = vec![0u8; 120];
+        head[..64].copy_from_slice(&elf_header(64, 56, 1));
+        head[64..120].copy_from_slice(&note_phdr(note_at, note.len() as u64));
+        std::fs::write(&path, &head).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(note_at + note.len() as u64 + 4096).unwrap();
+        file.write_all_at(&note, note_at).unwrap();
+        drop(file);
+
+        let file = File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        assert!(len > OLD_CAP, "the fixture is over the old cap: {len}");
+        let counting = Counting {
+            inner: FileSource { file: &file, len },
+            read: Cell::new(0),
+        };
+        let stamp = parse_source(&counting).unwrap();
+        assert_eq!(
+            stamp,
+            Stamp {
+                stamp_version: STAMP_VERSION,
+                protocol_version: 0x1122_3344,
+                flavour: FLAVOUR_LITEINST,
+            }
+        );
+        assert_eq!(counting.read.get(), 126, "only stamp-region bytes are read");
+        assert!(counting.read.get() < 512, "far under any whole-file read");
+        assert_eq!(parse_file(&file).unwrap(), stamp, "the public path agrees");
+    }
+
+    fn file_outcome(path: &Path) -> Result<Stamp, String> {
+        let file = File::open(path).unwrap();
+        match parse_file(&file) {
+            Ok(stamp) => Ok(stamp),
+            Err(ReadStampError::Malformed(why)) => Err(why),
+            Err(ReadStampError::Io(e)) => Err(format!("io: {e}")),
+        }
+    }
+
+    /// The slice parser and the file parser are one core: on valid
+    /// and malformed fixtures alike they return identical outcomes,
+    /// including the program-header offset at 2^63, which a pread
+    /// would refuse with EINVAL if the file path reached it
+    /// unchecked.
+    #[test]
+    fn parse_and_parse_file_agree_on_malformed_fixtures() {
+        let scratch = Scratch::new("differential");
+        let valid_note = note_bytes(0x1122_3344, FLAVOUR_LITEINST);
+        let valid = Stamp {
+            stamp_version: STAMP_VERSION,
+            protocol_version: 0x1122_3344,
+            flavour: FLAVOUR_LITEINST,
+        };
+        let mut duplicate = valid_note.to_vec();
+        duplicate.extend_from_slice(&valid_note);
+        let mut wrong_len = valid_note;
+        wrong_len[4..8].copy_from_slice(&20u32.to_le_bytes());
+        let mut truncated = valid_note;
+        truncated[4..8].copy_from_slice(&1000u32.to_le_bytes());
+        let fixtures: Vec<(&str, Vec<u8>, Result<Stamp, String>)> = vec![
+            ("valid", elf_with_segment(&valid_note, 120), Ok(valid)),
+            (
+                "duplicate note",
+                elf_with_segment(&duplicate, 120),
+                Err("2 literoot stamp notes (exactly one is allowed)".into()),
+            ),
+            (
+                "wrong descriptor length",
+                elf_with_segment(&wrong_len, 120),
+                Err("stamp descriptor is 20 bytes, expected 21".into()),
+            ),
+            (
+                "truncated note",
+                elf_with_segment(&truncated, 120),
+                Err("truncated note".into()),
+            ),
+            (
+                "program header offset at 2^63",
+                elf_header(1u64 << 63, 56, 1).to_vec(),
+                Err("program header out of bounds".into()),
+            ),
+            (
+                "program header offset past the file",
+                elf_header(4096, 56, 1).to_vec(),
+                Err("program header out of bounds".into()),
+            ),
+            (
+                "short file",
+                b"\x7fELF".to_vec(),
+                Err("not an ELF file".into()),
+            ),
+        ];
+        for (name, bytes, expected) in fixtures {
+            let path = scratch.0.join("fixture.so");
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(parse(&bytes), expected.clone(), "{name}: slice outcome");
+            assert_eq!(file_outcome(&path), expected, "{name}: file outcome");
+        }
+    }
+
+    /// A directory refuses as an I/O error, whatever its
+    /// filesystem's directory size: the refusal must not depend on
+    /// whether the directory's length happens to reach 64 bytes.
+    #[test]
+    fn parse_file_refuses_a_directory_as_io() {
+        let scratch = Scratch::new("directory");
+        let file = File::open(&scratch.0).unwrap();
+        match parse_file(&file) {
+            Err(ReadStampError::Io(e)) => {
+                assert_eq!(e.kind(), io::ErrorKind::IsADirectory, "{e}");
+            }
+            other => panic!("expected an I/O refusal for a directory, got {other:?}"),
+        }
+    }
 }
