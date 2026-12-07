@@ -3591,21 +3591,15 @@ impl Tool for RootfsTool {
                 Ok(guest.inject(rewritten).await?)
             }
             Syscall::Openat2(oa) => {
-                // Translate the path only; open_how passes through
-                // unchanged. literoot does not emulate the resolve flags:
-                // RESOLVE_IN_ROOT re-roots the absolute host path at the
-                // guest's dirfd, a known limit (design §4.9.8, (2b)).
+                // Scoped resolution: docs/design.md §4.9.8 describes the
+                // eligible pass-through route and remaining limitations.
                 let _probe_bump = ProbeBumpOnDrop;
                 let Some(path_ptr) = oa.path() else {
                     return Ok(guest.inject(oa).await?);
                 };
-                let mut guest_path = path_ptr.read(&guest.memory())?;
-                if self.dirfd_passthrough(guest, oa.dirfd(), &guest_path) {
-                    return Ok(guest.inject(oa).await?);
-                }
-                // The kernel copies open_how before it looks at the path
-                // (an unreadable one is its EFAULT), then follows a final
-                // symlink unless O_NOFOLLOW.
+                // Inspect only the base how to choose a route. The original
+                // pointer and complete size still go to the kernel, which
+                // validates flags, extension bytes and argument ordering.
                 let Some(how) = oa.how() else {
                     return Ok(guest.inject(oa).await?);
                 };
@@ -3613,6 +3607,21 @@ impl Tool for RootfsTool {
                     return Ok(guest.inject(oa).await?);
                 };
                 let how: reverie::syscalls::OpenHow = how;
+                if self.scoped_openat2_passthrough(guest, oa.dirfd(), how.resolve) {
+                    return Ok(guest.inject(oa).await?);
+                }
+                let mut guest_path = path_ptr.read(&guest.memory())?;
+                // An absolute BENEATH name is EXDEV before the anchor is
+                // examined (namei: path_init/nd_jump_root). Preserve the
+                // original call even when the anchor needs translation;
+                // preceding argument errors remain the kernel's as well.
+                if (how.resolve & RESOLVE_BENEATH != 0 && guest_path.is_absolute())
+                    || self.dirfd_passthrough(guest, oa.dirfd(), &guest_path)
+                {
+                    return Ok(guest.inject(oa).await?);
+                }
+                // A mapped subtree still needs today's translation route.
+                // This does not emulate scoped resolution across substitutions.
                 // As for openat, by the selected final entry. A
                 // synthesized cmdline is answered only for arguments the
                 // kernel accepts, asked through the guarded probe; when the
@@ -6325,6 +6334,81 @@ impl RootfsTool {
         }
     }
 
+    /// Scoped lookups can use the kernel's original anchor exactly when
+    /// its verified guest subtree needs no descendant substitution. Walk
+    /// the anchor only: inspecting the requested path here would preempt
+    /// BENEATH/IN_ROOT, NO_* and CACHED's own kernel lookup semantics.
+    fn scoped_openat2_passthrough<T: Guest<Self>>(
+        &self,
+        guest: &T,
+        dirfd: i32,
+        resolve: u64,
+    ) -> bool {
+        if resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) == 0 {
+            return false;
+        }
+        let cfg = self.config(guest);
+        let st = self.state.lock().unwrap();
+        let (raw, live_path) = if dirfd == libc::AT_FDCWD {
+            let cwd = if st.cwd == Path::new("/__literoot_unset__") {
+                self.seed_cwd(guest)
+            } else {
+                st.cwd.clone()
+            };
+            (Some(cwd), format!("{}/cwd", task_dir(guest)))
+        } else {
+            (
+                self.fd_guest_path(guest, &cfg, &st, dirfd),
+                format!("{}/fd/{dirfd}", task_dir(guest)),
+            )
+        };
+        drop(st);
+        let Some(raw) = raw.filter(|p| p.is_absolute() && p.as_path() != Path::new(UNNAMED_CWD)) else {
+            return false;
+        };
+        let links = GuestProcLinks::new(&cfg, guest.pid().as_raw(), guest.tid().as_raw());
+        let Ok(anchor) = cfg.canonical_guest_walk(Path::new("."), &raw, &links) else {
+            return false;
+        };
+        let host = cfg.translate(&anchor, Path::new("/"), None);
+        let Ok(live) = std::fs::metadata(live_path) else {
+            return false;
+        };
+        if !live.is_dir() || !same_file(&host, &live) {
+            return false;
+        }
+        // ! binds keep their raw spelling, ordinary binds use the walked
+        // stack. Neither form may hide a substitution below this anchor.
+        if cfg.binds.iter().any(|b| {
+            [&raw, &anchor].into_iter().any(|a| b.guest.as_path() != a.as_path() && b.guest.starts_with(a))
+        }) {
+            return false;
+        }
+        if scoped_missing_proc_synthesis_below(&anchor) {
+            return false;
+        }
+        let Ok(host) = std::fs::canonicalize(host) else {
+            return false;
+        };
+        if scoped_proc_synthesis_below(&host, &links) {
+            return false;
+        }
+        // procfs may also be mounted BELOW an otherwise ordinary anchor.
+        // Use current topology rather than assuming its name is /proc.
+        let Some(mounts) = proc_mounts(guest) else {
+            return false;
+        };
+        !mounts.into_iter().any(|mount| {
+            let below = mount.mountpoint != host && mount.mountpoint.starts_with(&host);
+            (below && scoped_proc_synthesis_below(&mount.mountpoint, &links))
+                // A kernel bind of /proc/P/task exposes numeric TIDs at
+                // its new mount root, also classified as process links.
+                || ((below || mount.mountpoint == host)
+                    && proc_task_root_pid(&mount.root)
+                        .is_some_and(|pid| links.guest_process(pid)))
+        })
+    }
+
     /// True when a relative path's dirfd has no guest path or is not a
     /// directory (unknown, stale, deleted, a pipe): the syscall must pass through
     /// untranslated so the kernel reports ENOTDIR/EBADF itself
@@ -8334,6 +8418,199 @@ fn socket_unchanged(task: &str, fd: i32, link: &Path) -> bool {
     #[cfg(test)]
     crate::dead_base::trace("reread");
     std::fs::read_link(format!("{task}/fd/{fd}")).is_ok_and(|now| now == link)
+}
+
+/// Whether this real host subtree contains proc entries whose guest
+/// root/exe/cmdline view differs from the kernel's. Ask the same procfs
+/// classifier and ownership policy as the walker, including proc aliases.
+/// A process directory and its task subtree have those entries; fd/ and
+/// map_files/ do not. No process enumeration or requested-path probe.
+fn scoped_proc_synthesis_below(host: &Path, links: &GuestProcLinks<'_>) -> bool {
+    use crate::translate::{proc_entry, MagicKind, ProcEntry};
+    let guest_root = |path: &Path| {
+        matches!(proc_entry(path, links).0, ProcEntry::Magic(link)
+            if link.kind == MagicKind::Root && links.guest_process(link.pid))
+    };
+    guest_root(&host.join("root"))
+        || guest_root(&host.join("self/root"))
+        || crate::translate::procfs_root_of(&host.join("."))
+            .and_then(|root| host.strip_prefix(root).ok())
+            .and_then(|relative| proc_task_root_pid(&Path::new("/").join(relative)))
+            .is_some_and(|pid| links.guest_process(pid))
+}
+
+/// A task directory's numeric children can contain synthesized root/exe/
+/// cmdline entries. The same proc-relative shape handles an ordinary
+/// procfs path and a kernel bind mount whose root is that task directory.
+fn proc_task_root_pid(root: &Path) -> Option<i32> {
+    if root.file_name()? != "task" || root.parent()?.parent()? != Path::new("/") {
+        return None;
+    }
+    let pid = root.parent()?.file_name()?.to_str()?;
+    (!pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| pid.parse().ok()).flatten()
+}
+
+/// Plain -r's spelling-based synthesis spans /proc/<pid>/{exe,cmdline},
+/// not only self/thread-self (spells_proc_self_link, is_self_exe and
+/// spelled_cmdline_pid). Its named ancestors are / and /proc even when
+/// planted self/thread-self directories hide just those two spellings.
+/// Below a live named process directory its direct parent is present,
+/// so missing-parent synthesis cannot apply; real procfs is checked above.
+fn scoped_missing_proc_synthesis_below(anchor: &Path) -> bool {
+    Path::new("/proc").starts_with(anchor)
+}
+
+/// The calling task's current procfs mounts, including ordinary anchors.
+/// A failed topology read/parse cannot establish the unchanged-subtree
+/// invariant; the caller retains the existing translation route.
+#[derive(Debug, PartialEq, Eq)]
+struct ProcMount {
+    root: PathBuf,
+    mountpoint: PathBuf,
+}
+
+fn proc_mounts<T: Guest<RootfsTool>>(guest: &T) -> Option<Vec<ProcMount>> {
+    proc_mounts_from(&std::fs::read(format!("{}/mountinfo", task_dir(guest))).ok()?)
+}
+
+fn proc_mounts_from(bytes: &[u8]) -> Option<Vec<ProcMount>> {
+    use std::os::unix::ffi::OsStringExt as _;
+    fn decode(encoded: &[u8]) -> Option<PathBuf> {
+        let mut decoded = Vec::new();
+        let mut i = 0;
+        while i < encoded.len() {
+            if encoded[i] == b'\\' {
+                let byte = match encoded.get(i..i + 4)? {
+                    b"\\040" => b' ',
+                    b"\\011" => b'\t',
+                    b"\\012" => b'\n',
+                    b"\\134" => b'\\',
+                    _ => return None,
+                };
+                decoded.push(byte);
+                i += 4;
+            } else {
+                decoded.push(encoded[i]);
+                i += 1;
+            }
+        }
+        let path = PathBuf::from(std::ffi::OsString::from_vec(decoded));
+        path.is_absolute().then_some(path)
+    }
+    let mut mounts = Vec::new();
+    let mut saw_mount = false;
+    for line in bytes.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+        // mountinfo uses SPACE separators, including empty source fields.
+        // CR/VT/FF are legal, unescaped filename bytes; splitting ASCII
+        // whitespace or dropping empty fields would change field positions.
+        let fields: Vec<&[u8]> = line.split(|b| *b == b' ').collect();
+        let separator = fields.iter().position(|field| *field == b"-")?;
+        if separator < 6 || fields.get(separator + 3).is_none() {
+            return None;
+        }
+        saw_mount = true;
+        if *fields.get(separator + 1)? != b"proc" {
+            continue;
+        }
+        mounts.push(ProcMount {
+            root: decode(fields.get(3)?)?,
+            mountpoint: decode(fields.get(4)?)?,
+        });
+    }
+    saw_mount.then_some(mounts)
+}
+
+#[cfg(test)]
+mod scoped_openat2_tests {
+    use super::*;
+
+    #[test]
+    fn mount_topology_decodes_proc_paths_without_losing_bytes() {
+        let topology = b"24 1 0:20 / /mounted\\040proc\\134name rw - proc proc rw\n25 1 0:21 / /dev rw - tmpfs  rw\n26 1 0:22 / /other-proc rw - proc  rw\n";
+        assert_eq!(
+            proc_mounts_from(topology),
+            Some(vec![
+                ProcMount {
+                    root: PathBuf::from("/"),
+                    mountpoint: PathBuf::from("/mounted proc\\name"),
+                },
+                ProcMount {
+                    root: PathBuf::from("/"),
+                    mountpoint: PathBuf::from("/other-proc"),
+                },
+            ]),
+        );
+    }
+
+    #[test]
+    fn incomplete_topology_does_not_prove_a_plain_subtree() {
+        for malformed in [
+            &b""[..],
+            &b"\n"[..],
+            &b"24 1 0:20 / /proc rw proc proc rw\n"[..],
+            &b"24 1 0:20 / /proc rw - proc\n"[..],
+            &b"24 1 0:20 / relative rw - proc proc rw\n"[..],
+            &b"24 1 0:20 / /bad\\999path rw - proc proc rw\n"[..],
+        ] {
+            assert_eq!(proc_mounts_from(malformed), None, "{malformed:?}");
+        }
+    }
+
+    #[test]
+    fn mount_topology_preserves_unescaped_filename_bytes() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let topology = b"24 1 0:20 / /mounted\r\x0b\x0c\xffproc rw - proc proc rw\n";
+        let mounts = proc_mounts_from(topology).unwrap();
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].mountpoint.as_os_str().as_bytes(), b"/mounted\r\x0b\x0c\xffproc");
+    }
+
+    #[test]
+    fn task_mount_root_is_retained_without_excluding_other_proc_subtrees() {
+        let mounts = proc_mounts_from(b"24 1 0:20 /123/task /tasks-alias rw - proc proc rw\n").unwrap();
+        assert_eq!(mounts[0].root, Path::new("/123/task"));
+        assert_eq!(proc_task_root_pid(&mounts[0].root), Some(123));
+        for root in ["/sys", "/123/fd", "/task", "/ordinary/task", "/123/task/456", "/-1/task"] {
+            assert_eq!(proc_task_root_pid(Path::new(root)), None, "{root}");
+        }
+    }
+
+    #[test]
+    fn missing_proc_footprint_includes_all_numeric_process_spellings() {
+        // Existing self and thread-self directories do not exhaust the
+        // spelling-based footprint: absent numeric parents still synthesize.
+        for anchor in ["/", "/proc"] {
+            assert!(scoped_missing_proc_synthesis_below(Path::new(anchor)));
+        }
+        for anchor in ["/guest-cwd", "/proc/self", "/proc/thread-self", "/proc/123", "/procx"] {
+            assert!(!scoped_missing_proc_synthesis_below(Path::new(anchor)));
+        }
+        assert!(is_self_exe(Path::new("/proc/123/exe"), 123));
+        assert_eq!(spelled_cmdline_pid(Path::new("/proc/456/cmdline"), 123), Some(456));
+    }
+
+    #[test]
+    fn proc_process_subtrees_need_synthesis_but_fd_subtrees_do_not() {
+        let cfg = RootConfig::new(PathBuf::from("/"), vec![]);
+        let own = std::process::id() as i32;
+        let links = GuestProcLinks::new(&cfg, own, own);
+        for dir in [
+            PathBuf::from("/proc"),
+            PathBuf::from(format!("/proc/{own}")),
+            PathBuf::from(format!("/proc/{own}/task")),
+            PathBuf::from(format!("/proc/{own}/task/{own}")),
+        ] {
+            assert!(scoped_proc_synthesis_below(&dir, &links), "{}", dir.display());
+        }
+        for dir in [
+            PathBuf::from(format!("/proc/{own}/fd")),
+            PathBuf::from(format!("/proc/{own}/map_files")),
+            PathBuf::from("/proc/sys"),
+        ] {
+            assert!(!scoped_proc_synthesis_below(&dir, &links), "{}", dir.display());
+        }
+    }
 }
 
 /// True when `path` is the same file (device and inode) as `live`.
