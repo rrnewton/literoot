@@ -137,12 +137,20 @@ impl VTracee {
 }
 
 #[derive(Default)]
+pub struct Registry {
+    pub tracees: HashMap<i32, VTracee>,
+    /// Every guest tid the Tool has seen (attach target check).
+    pub known: std::collections::HashSet<i32>,
+}
+
+pub static VTRACE: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
+
 /// Tasks in a synthesized job-control stop (self-SIGSTOP
 /// before any tracer attaches): Reverie suppresses SIGSTOP,
 /// so the stop is emulated by parking the task's Kill
 /// handler until SIGCONT or a tracer attaches.
-pub static JOBSTOP: Mutex<HashSet<i32>> = Mutex::new(HashSet::new());
-pub static JOBCONT: Mutex<HashSet<i32>> = Mutex::new(HashSet::new());
+pub static JOBSTOP: LazyLock<Mutex<HashSet<i32>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+pub static JOBCONT: LazyLock<Mutex<HashSet<i32>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
 pub fn jobstop_add(tid: i32) {
     JOBSTOP.lock().unwrap().insert(tid);
@@ -185,13 +193,6 @@ pub fn kill_tracee(tid: i32) -> bool {
     true
 }
 
-pub struct Registry {
-    pub tracees: HashMap<i32, VTracee>,
-    /// Every guest tid the Tool has seen (attach target check).
-    pub known: std::collections::HashSet<i32>,
-}
-
-pub static VTRACE: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
 /// Wakes parked wait4/waitid handlers on any registry change.
 pub static VT_WAKE: LazyLock<Notify> = LazyLock::new(Notify::new);
 
