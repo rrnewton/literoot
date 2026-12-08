@@ -4366,7 +4366,7 @@ impl RootfsTool {
                             // pass the host regset through (the
                             // host kernel applies ptrace_regset
                             // truncation and iov_len write-back).
-                            let iov_ptr = data.ok_or(Errno::EFAULT)?;
+                            let iov_ptr = data.ok_or(reverie::syscalls::Errno::EFAULT)?;
                             let iov: libc::iovec = guest.memory().read_value(iov_ptr.cast()).map_err(Error::from)?;
                             let cap = (iov.iov_len as usize).min(16384);
                             let mut buf = vec![0u8; cap];
@@ -4374,7 +4374,7 @@ impl RootfsTool {
                                 let src = reverie::syscalls::AddrMut::from_ptr(
                                     iov.iov_base as *mut u8,
                                 )
-                                .ok_or(Errno::EFAULT)?;
+                                .ok_or(reverie::syscalls::Errno::EFAULT)?;
                                 guest.memory().read_exact(src, &mut buf).map_err(Error::from)?;
                             }
                             let host_len = crate::vtrace::host_regset(
@@ -4387,14 +4387,14 @@ impl RootfsTool {
                                 let dst = reverie::syscalls::AddrMut::from_ptr(
                                     iov.iov_base as *mut u8,
                                 )
-                                .ok_or(Errno::EFAULT)?;
+                                .ok_or(reverie::syscalls::Errno::EFAULT)?;
                                 guest.memory().write_exact(dst, &buf[..host_len.min(cap)]).map_err(Error::from)?;
                             }
                             let new_iov = libc::iovec { iov_base: iov.iov_base, iov_len: host_len };
                             guest.memory().write_value(iov_ptr.cast(), &new_iov).map_err(Error::from)?;
                             return Ok(0);
                         }
-                        let iov_ptr = data.ok_or(Errno::EFAULT)?;
+                        let iov_ptr = data.ok_or(reverie::syscalls::Errno::EFAULT)?;
                         let iov: libc::iovec = guest.memory().read_value(iov_ptr.cast()).map_err(Error::from)?;
                         let regs_len = std::mem::size_of::<libc::user_regs_struct>();
                         let n = (iov.iov_len as usize).min(regs_len);
@@ -4409,7 +4409,7 @@ impl RootfsTool {
                             let dst = reverie::syscalls::AddrMut::from_ptr(
                                 iov.iov_base as *mut u8,
                             )
-                            .ok_or(Errno::EFAULT)?;
+                            .ok_or(reverie::syscalls::Errno::EFAULT)?;
                             guest.memory().write_exact(dst, &bytes[..n]).map_err(Error::from)?;
                             let new_iov = libc::iovec { iov_base: iov.iov_base, iov_len: n };
                             guest.memory().write_value(iov_ptr.cast(), &new_iov).map_err(Error::from)?;
@@ -4420,7 +4420,7 @@ impl RootfsTool {
                             let src = reverie::syscalls::AddrMut::from_ptr(
                                 iov.iov_base as *mut libc::user_regs_struct,
                             )
-                            .ok_or(Errno::EFAULT)?;
+                            .ok_or(reverie::syscalls::Errno::EFAULT)?;
                             let regs: libc::user_regs_struct =
                                 guest.memory().read_value(src).map_err(Error::from)?;
                             crate::vtrace::set_regs(self_tgid, target, regs)?;
@@ -4431,7 +4431,7 @@ impl RootfsTool {
                         // PTRACE_GET_SYSCALL_INFO.
                         let info = crate::vtrace::get_syscall_info(self_tgid, target)?;
                         let size = addr_raw;
-                        let ptr = data.ok_or(Errno::EFAULT)?;
+                        let ptr = data.ok_or(reverie::syscalls::Errno::EFAULT)?;
                         let mut buf = [0u8; 88];
                         buf[0] = info.op;
                         buf[4..8].copy_from_slice(&0xC000_003Eu32.to_ne_bytes());
@@ -4467,7 +4467,7 @@ impl RootfsTool {
                     }
                     x if x == 0x4202 || x == 0x4203 => {
                         // GETSIGINFO/SETSIGINFO.
-                        let ptr = data.ok_or(Errno::EFAULT)?;
+                        let ptr = data.ok_or(reverie::syscalls::Errno::EFAULT)?;
                         if x == 0x4202 {
                             let info = crate::vtrace::get_siginfo(self_tgid, target)?;
                             guest
@@ -5845,7 +5845,7 @@ impl RootfsTool {
                         let p = reverie::syscalls::AddrMut::from_ptr(
                             (ptr.as_raw() + 16) as *mut i32,
                         )
-                        .ok_or(Errno::EFAULT)?;
+                        .ok_or(reverie::syscalls::Errno::EFAULT)?;
                         guest.memory().read_value(p).map_err(Error::from)?
                     }
                     None => 0,
