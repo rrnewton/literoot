@@ -206,42 +206,6 @@ pub static JOBCONT: LazyLock<Mutex<HashSet<i32>>> = LazyLock::new(|| Mutex::new(
 /// (separate from JOBCONT, which the parked task consumes).
 pub static JOBCONT_REPORT: LazyLock<Mutex<HashSet<i32>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
-/// Tids with a SIGSTOP sent but not yet parked: marked
-/// synchronously in the sender's dispatch so a status
-/// reader racing the target's park (Reverie's spawn
-/// bind) already sees the job stop. Cleared on SIGCONT,
-/// SIGKILL and exit.
-pub static JOBSTOP_PENDING: LazyLock<Mutex<HashSet<i32>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
-
-pub fn jobstop_pending_add(tid: i32) {
-    JOBSTOP_PENDING.lock().unwrap().insert(tid);
-}
-
-pub fn jobstop_pending_clear(tid: i32) {
-    JOBSTOP_PENDING.lock().unwrap().remove(&tid);
-}
-
-/// Pending or active synthesized job stop.
-pub fn jobstop_active(tid: i32) -> bool {
-    JOBSTOP_PENDING.lock().unwrap().contains(&tid)
-        || JOBSTOP.lock().unwrap().contains_key(&tid)
-}
-
-/// Record a guest signal send for the TracerPid rule:
-/// SIGSTOP to an untraced guest marks a pending job
-/// stop; SIGCONT/SIGKILL clear it.
-pub fn note_signal_send(target_tid: i32, sig: i32) {
-    if target_tid <= 0 {
-        return;
-    }
-    if sig == libc::SIGSTOP && !is_traced(target_tid) {
-        jobstop_pending_add(target_tid);
-        crate::debug_log::line(target_tid, "jobstop_pending mark");
-    } else if sig == libc::SIGCONT || sig == libc::SIGKILL {
-        jobstop_pending_clear(target_tid);
-    }
-}
 
 pub fn jobstop_add(tid: i32) {
     JOBSTOP.lock().unwrap().insert(tid, false);
@@ -253,7 +217,6 @@ pub fn jobstop_take_cont(tid: i32) -> bool {
 }
 
 pub fn jobstop_cont(tid: i32) {
-    jobstop_pending_clear(tid);
     if JOBSTOP.lock().unwrap().contains_key(&tid) {
         JOBCONT.lock().unwrap().insert(tid);
         JOBCONT_REPORT.lock().unwrap().insert(tid);
@@ -934,7 +897,6 @@ pub fn note_exit(tid: i32, raw_status: i32) {
     JOBSTOP.lock().unwrap().remove(&tid);
     JOBCONT.lock().unwrap().remove(&tid);
     JOBCONT_REPORT.lock().unwrap().remove(&tid);
-    jobstop_pending_clear(tid);
     if let Some(tracer_tgid) = tracer_tgid {
         let (code, status) = if raw_status & 0x7f == 0 {
             (libc::CLD_EXITED, (raw_status >> 8) & 0xff)
@@ -1354,23 +1316,6 @@ mod tests {
         traceme(child, child, parent_tgid).unwrap();
         assert_eq!(tracer_of(child), Some(parent_tid));
         VTRACE.lock().unwrap().tracees.remove(&child);
-    }
-
-    #[test]
-    fn jobstop_pending_marked_at_send() {
-        let child = 424_801;
-        note_thread_start(child, 424_800);
-        assert!(!jobstop_active(child));
-        note_signal_send(child, libc::SIGSTOP);
-        assert!(jobstop_active(child));
-        note_signal_send(child, libc::SIGCONT);
-        assert!(!jobstop_active(child));
-        note_signal_send(child, libc::SIGSTOP);
-        note_signal_send(child, libc::SIGKILL);
-        assert!(!jobstop_active(child));
-        // Other signals do not mark.
-        note_signal_send(child, libc::SIGTERM);
-        assert!(!jobstop_active(child));
     }
 
     #[test]

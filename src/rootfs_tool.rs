@@ -2835,7 +2835,6 @@ impl Tool for RootfsTool {
             reverie::syscalls::Sysno::clone | reverie::syscalls::Sysno::clone3 => true,
             _ => false,
         };
-        Self::note_signal_send_syscall(vt_nr, vt_args, vt_tid);
         let result = match vt_skip {
             Some(ret) => Ok(ret),
             None => self.dispatch_syscall_inner(guest, syscall, swallow_armed).await,
@@ -6941,60 +6940,27 @@ impl RootfsTool {
     /// kernel's own file.
     /// Guest-visible TracerPid rule (design §4.5), decided
     /// by the target's own state so every reader sees one
-    /// value: the virtual tracer when virtual-traced; 0
-    /// while an untraced guest has a pending or active
-    /// synthesized job stop (the native value, and the
-    /// state Reverie's spawn bind requires); else
-    /// literoot's pid, as proot shows its pid for every
-    /// guest. Unknown processes are not intercepted.
+    /// value: the virtual tracer's thread id when
+    /// virtual-traced; 0 for a forked guest that has not
+    /// yet exec'd; else literoot's pid, as proot shows
+    /// its pid for every guest. Unknown processes are
+    /// not intercepted.
     fn guest_tracer_pid(pid: i32) -> Option<i32> {
         if let Some(tracer) = crate::vtrace::tracer_of(pid) {
             return Some(tracer);
         }
         crate::vtrace::ppid_of(pid)?;
-        let active = crate::vtrace::jobstop_active(pid) || crate::vtrace::is_newborn(pid);
-        crate::debug_log::line(pid, &format!("tracer_pid jobstop_active={}", active as i32));
-        if active {
+        crate::debug_log::line(
+            pid,
+            &format!("tracer_pid newborn={}", crate::vtrace::is_newborn(pid) as i32),
+        );
+        if crate::vtrace::is_newborn(pid) {
             Some(0)
         } else {
             Some(std::process::id() as i32)
         }
     }
 
-    /// The pid a pidfd names, from the sender's fdinfo
-    /// (host /proc/<tid>/fdinfo/<fd> "Pid:" line).
-    fn pidfd_target_pid(sender_tid: i32, fd: i32) -> Option<i32> {
-        let text = std::fs::read_to_string(format!("/proc/{sender_tid}/fdinfo/{fd}")).ok()?;
-        text.lines().find_map(|l| {
-            l.strip_prefix("Pid:")
-                .and_then(|v| v.trim().parse::<i32>().ok())
-        })
-    }
-
-    /// Mark pending job stops for every signal-send
-    /// syscall shape (kill, tgkill, tkill, rt_sigqueueinfo,
-    /// rt_tgsigqueueinfo, pidfd_send_signal) before
-    /// dispatch, synchronously in the sender.
-    fn note_signal_send_syscall(nr: reverie::syscalls::Sysno, args: [u64; 6], sender_tid: i32) {
-        use reverie::syscalls::Sysno;
-        let (target, sig) = match nr {
-            Sysno::kill => (args[0] as i32, args[1] as i32),
-            Sysno::tgkill => (args[1] as i32, args[2] as i32),
-            Sysno::tkill => (args[0] as i32, args[1] as i32),
-            Sysno::rt_sigqueueinfo => (args[0] as i32, args[1] as i32),
-            Sysno::rt_tgsigqueueinfo => (args[1] as i32, args[2] as i32),
-            _ if nr as usize == libc::SYS_pidfd_send_signal as usize => (
-                Self::pidfd_target_pid(sender_tid, args[0] as i32).unwrap_or(0),
-                args[1] as i32,
-            ),
-            _ => return,
-        };
-        crate::debug_log::line(
-            sender_tid,
-            &format!("signal_send nr={} sig={} target={}", nr as usize, sig, target),
-        );
-        crate::vtrace::note_signal_send(target, sig);
-    }
 
     /// Rewrite only the TracerPid line of a /proc status
     /// body; every other byte is preserved.
@@ -11222,75 +11188,6 @@ mod tests {
     }
 
     #[test]
-    fn signal_send_senders_mark_pending() {
-        use reverie::syscalls::Sysno;
-        let me = std::process::id() as i32;
-        let child = 424_901;
-        crate::vtrace::note_thread_start(child, me);
-        let sender = 424_900;
-        let stop = libc::SIGSTOP as u64;
-        let cont = libc::SIGCONT as u64;
-        // kill(pid, SIGSTOP)
-        super::RootfsTool::note_signal_send_syscall(
-            Sysno::kill,
-            [child as u64, stop, 0, 0, 0, 0],
-            sender,
-        );
-        assert!(crate::vtrace::jobstop_active(child));
-        super::RootfsTool::note_signal_send_syscall(
-            Sysno::kill,
-            [child as u64, cont, 0, 0, 0, 0],
-            sender,
-        );
-        assert!(!crate::vtrace::jobstop_active(child));
-        // tgkill(tgid, tid, SIGSTOP)
-        super::RootfsTool::note_signal_send_syscall(
-            Sysno::tgkill,
-            [me as u64, child as u64, stop, 0, 0, 0],
-            sender,
-        );
-        assert!(crate::vtrace::jobstop_active(child));
-        crate::vtrace::jobstop_pending_clear(child);
-        // tkill(tid, SIGSTOP)
-        super::RootfsTool::note_signal_send_syscall(
-            Sysno::tkill,
-            [child as u64, stop, 0, 0, 0, 0],
-            sender,
-        );
-        assert!(crate::vtrace::jobstop_active(child));
-        crate::vtrace::jobstop_pending_clear(child);
-        // rt_sigqueueinfo(pid, SIGSTOP, info)
-        super::RootfsTool::note_signal_send_syscall(
-            Sysno::rt_sigqueueinfo,
-            [child as u64, stop, 0, 0, 0, 0],
-            sender,
-        );
-        assert!(crate::vtrace::jobstop_active(child));
-        crate::vtrace::jobstop_pending_clear(child);
-        // rt_tgsigqueueinfo(tgid, tid, SIGSTOP, info)
-        super::RootfsTool::note_signal_send_syscall(
-            Sysno::rt_tgsigqueueinfo,
-            [me as u64, child as u64, stop, 0, 0, 0],
-            sender,
-        );
-        assert!(crate::vtrace::jobstop_active(child));
-        crate::vtrace::jobstop_pending_clear(child);
-        // pidfd_send_signal: resolve a real pidfd to self.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, me as libc::c_long, 0 as libc::c_long) };
-        assert!(fd >= 0);
-        let tid = unsafe { libc::gettid() } as i32;
-        assert_eq!(super::RootfsTool::pidfd_target_pid(tid, fd as i32), Some(me));
-        super::RootfsTool::note_signal_send_syscall(
-            Sysno::new(libc::SYS_pidfd_send_signal as usize).unwrap(),
-            [fd as u64, stop, 0, 0, 0, 0],
-            tid,
-        );
-        assert!(crate::vtrace::jobstop_active(me));
-        crate::vtrace::jobstop_pending_clear(me);
-        unsafe { libc::close(fd as i32) };
-    }
-
-    #[test]
     fn status_tracer_pid_rule_cases() {
         // Running untraced guests see the substrate pid,
         // root or not (proot parity).
@@ -11304,11 +11201,6 @@ mod tests {
         assert_eq!(super::RootfsTool::guest_tracer_pid(424_503), Some(0));
         crate::vtrace::note_exec(424_503);
         assert_eq!(super::RootfsTool::guest_tracer_pid(424_503), Some(me));
-        // A pending job stop shows 0 until SIGCONT.
-        crate::vtrace::note_signal_send(424_502, libc::SIGSTOP);
-        assert_eq!(super::RootfsTool::guest_tracer_pid(424_502), Some(0));
-        crate::vtrace::note_signal_send(424_502, libc::SIGCONT);
-        assert_eq!(super::RootfsTool::guest_tracer_pid(424_502), Some(me));
         // Unknown process: no intercept.
         assert_eq!(super::RootfsTool::guest_tracer_pid(424_599), None);
         // Path forms.
