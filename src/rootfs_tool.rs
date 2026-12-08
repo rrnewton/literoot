@@ -1961,6 +1961,10 @@ impl Tool for RootfsTool {
         // Virtual-tracer death report (the tracer's wait sees
         // this exit through the registry, not the kernel).
         crate::vtrace::note_exit(pid.as_raw(), exit_status.into_raw());
+        // Tracer death detaches its tracees (kernel
+        // exit_ptrace): parked tracees resume detached
+        // instead of hanging the session.
+        crate::vtrace::note_tracer_exit(pid.as_raw());
         // The exit summaries, where the side log is open here (the ptrace
         // backend): one receipt for this process's emission. A guest
         // process's reporter takes them into its exit drain instead.
@@ -2153,7 +2157,7 @@ impl Tool for RootfsTool {
             let regs = guest.regs().await;
             let out = crate::vtrace::park(
                 guest.tid().as_raw(),
-                crate::vtrace::VStop { sig: libc::SIGSTOP, event: 0 },
+                crate::vtrace::VStop { sig: libc::SIGSTOP, event: 0, signal_stop: false },
                 regs,
                 None,
                 None,
@@ -2218,6 +2222,7 @@ impl Tool for RootfsTool {
         if crate::vtrace::is_traced(tid.as_raw()) {
             crate::vtrace::note_exit(tid.as_raw(), exit_status.into_raw());
         }
+        crate::vtrace::note_tracer_thread_exit(tid.as_raw());
         let mut st = self.state.lock().unwrap();
         // An exited thread's admitted probes can no longer inject (S.3).
         st.admission.release_thread(tid.as_raw());
@@ -2254,9 +2259,9 @@ impl Tool for RootfsTool {
             let mut info = [0u8; 128];
             info[0..4].copy_from_slice(&raw.to_ne_bytes());
             let stop = if raw == libc::SIGSTOP && crate::vtrace::take_interrupt(tid) {
-                crate::vtrace::VStop { sig: libc::SIGTRAP, event: crate::vtrace::EVENT_STOP }
+                crate::vtrace::VStop { sig: libc::SIGTRAP, event: crate::vtrace::EVENT_STOP, signal_stop: false }
             } else {
-                crate::vtrace::VStop { sig: raw, event: 0 }
+                crate::vtrace::VStop { sig: raw, event: 0, signal_stop: true }
             };
             let out = crate::vtrace::park(
                 tid,
@@ -2295,9 +2300,9 @@ impl Tool for RootfsTool {
             let mut info = [0u8; 128];
             info[0..4].copy_from_slice(&signal.to_ne_bytes());
             let stop = if signal == libc::SIGSTOP && crate::vtrace::take_interrupt(tid) {
-                crate::vtrace::VStop { sig: libc::SIGTRAP, event: crate::vtrace::EVENT_STOP }
+                crate::vtrace::VStop { sig: libc::SIGTRAP, event: crate::vtrace::EVENT_STOP, signal_stop: false }
             } else {
-                crate::vtrace::VStop { sig: signal, event: 0 }
+                crate::vtrace::VStop { sig: signal, event: 0, signal_stop: true }
             };
             let out = crate::vtrace::park(
                 tid,
@@ -5478,9 +5483,9 @@ impl RootfsTool {
         let tid = guest.tid().as_raw();
         loop {
             let stop = if crate::vtrace::take_interrupt(tid) {
-                crate::vtrace::VStop { sig: libc::SIGTRAP, event: crate::vtrace::EVENT_STOP }
+                crate::vtrace::VStop { sig: libc::SIGTRAP, event: crate::vtrace::EVENT_STOP, signal_stop: false }
             } else {
-                crate::vtrace::VStop { sig: libc::SIGSTOP, event: 0 }
+                crate::vtrace::VStop { sig: libc::SIGSTOP, event: 0, signal_stop: true }
             };
             let regs = guest.regs().await;
             let mut info = [0u8; 128];

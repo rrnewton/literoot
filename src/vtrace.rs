@@ -64,6 +64,12 @@ pub enum Resume {
 pub struct VStop {
     pub sig: i32,
     pub event: u32,
+    /// True for signal-delivery stops (the stop signal was
+    /// dequeued for delivery and is held in exit_code):
+    /// tracer-death detach delivers it (except SIGSTOP,
+    /// suppressed for proot parity). Syscall, exec, fork and
+    /// initial stops resume with no signal.
+    pub signal_stop: bool,
 }
 
 /// Syscall-stop detail for PTRACE_GET_SYSCALL_INFO.
@@ -540,11 +546,78 @@ pub fn note_thread_start(tid: i32, ppid: i32) -> bool {
     }
     let mut child = VTracee::new(tracer_tgid, tracer_tid);
     child.options = opts;
-    child.stop = Some(VStop { sig: libc::SIGSTOP, event: 0 });
+    child.stop = Some(VStop { sig: libc::SIGSTOP, event: 0, signal_stop: false });
     reg.tracees.insert(tid, child);
     drop(reg);
     wake_all();
     true
+}
+
+/// Resume signal for a tracee whose tracer died, kernel
+/// exit_ptrace semantics with proot's SIGSTOP suppression:
+/// EXITKILL tracees die; signal-delivery stops deliver
+/// their signal except SIGSTOP (suppressed, as proot's
+/// SIGSTOP_IGNORED first-stop handling); syscall, exec,
+/// fork and initial stops resume with no signal. The
+/// kernel would group-stop a SIGSTOP tracee
+/// (__ptrace_unlink reinstates JOBCTL_STOP_PENDING) and
+/// then SIGHUP an orphaned pgrp; in this layout the guest
+/// parent chain shares one pgrp, so no SIGHUP fires and a
+/// group-stopped tracee would hang the session, which is
+/// why proot suppresses it.
+pub fn tracer_death_resume_sig(stop: Option<VStop>, exitkill: bool) -> i32 {
+    if exitkill {
+        return libc::SIGKILL;
+    }
+    match stop {
+        Some(st) if st.signal_stop && st.sig != libc::SIGSTOP => st.sig,
+        _ => 0,
+    }
+}
+
+/// Tracer process death: detach every tracee it owned
+/// (kernel exit_ptrace). Parked tracees resume detached;
+/// running tracees are simply unregistered.
+pub fn note_tracer_exit(tracer_tgid: i32) {
+    detach_tracees(|t| t.tracer_tgid == tracer_tgid);
+}
+
+/// Tracer thread death: the kernel detaches when the
+/// tracer task dies, even if its process lives.
+pub fn note_tracer_thread_exit(tracer_tid: i32) {
+    detach_tracees(|t| t.tracer_tid == tracer_tid);
+}
+
+fn detach_tracees<F: Fn(&VTracee) -> bool>(owned: F) {
+    let mut notifies = Vec::new();
+    {
+        let mut reg = VTRACE.lock().unwrap();
+        let tids: Vec<i32> = reg
+            .tracees
+            .iter()
+            .filter(|(_, t)| owned(t) && t.exited.is_none())
+            .map(|(tid, _)| *tid)
+            .collect();
+        for tid in tids {
+            let remove = {
+                let t = reg.tracees.get_mut(&tid).unwrap();
+                let sig = tracer_death_resume_sig(t.stop, t.options & O_EXITKILL != 0);
+                t.resume = Resume::Cont;
+                t.resume_sig = sig;
+                t.resumed = true;
+                t.detached = true;
+                notifies.push(t.notify.clone());
+                t.stop.is_none()
+            };
+            if remove {
+                reg.tracees.remove(&tid);
+            }
+        }
+    }
+    for n in notifies {
+        n.notify_waiters();
+    }
+    wake_all();
 }
 
 pub fn note_exit(tid: i32, raw_status: i32) {
@@ -594,7 +667,7 @@ pub fn note_fork_child(parent_tid: i32, child_tid: i32, event: u32) -> Option<u3
         // initial stop is moot, the exit report stands.
         child.exited = Some(raw);
     } else {
-        child.stop = Some(VStop { sig: libc::SIGSTOP, event: 0 });
+        child.stop = Some(VStop { sig: libc::SIGSTOP, event: 0, signal_stop: false });
     }
     reg.tracees.insert(child_tid, child);
     drop(reg);
@@ -754,12 +827,26 @@ mod tests {
     /// when the caller passed want_stopped=false (the a1
     /// exec-trap wedge: waitpid(-1, 0) never saw the stop).
     #[test]
+    fn tracer_death_resume_sig_rules() {
+        let sigstop = VStop { sig: libc::SIGSTOP, event: 0, signal_stop: true };
+        assert_eq!(tracer_death_resume_sig(Some(sigstop), false), 0);
+        let sigsegv = VStop { sig: libc::SIGSEGV, event: 0, signal_stop: true };
+        assert_eq!(tracer_death_resume_sig(Some(sigsegv), false), libc::SIGSEGV);
+        let syscall_stop = VStop { sig: libc::SIGTRAP | 0x80, event: 0, signal_stop: false };
+        assert_eq!(tracer_death_resume_sig(Some(syscall_stop), false), 0);
+        let exec_stop = VStop { sig: libc::SIGTRAP, event: EVENT_EXEC, signal_stop: false };
+        assert_eq!(tracer_death_resume_sig(Some(exec_stop), false), 0);
+        assert_eq!(tracer_death_resume_sig(None, false), 0);
+        assert_eq!(tracer_death_resume_sig(Some(sigsegv), true), libc::SIGKILL);
+    }
+
+    #[test]
     fn ptrace_stop_reports_without_wuntraced() {
         let (tracer, tid) = (424_242, 424_243);
         {
             let mut reg = VTRACE.lock().unwrap();
             let mut t = VTracee::new(tracer, tracer);
-            t.stop = Some(VStop { sig: libc::SIGTRAP, event: EVENT_EXEC });
+            t.stop = Some(VStop { sig: libc::SIGTRAP, event: EVENT_EXEC, signal_stop: false });
             reg.tracees.insert(tid, t);
         }
         let rep = find_report(tracer, -1, false, false, false);
