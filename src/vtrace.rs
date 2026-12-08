@@ -340,6 +340,16 @@ pub fn note_sigchld_action(tgid: i32, ign: bool, nocldstop: bool) {
         .insert(tgid, SigchldAction { ign, nocldstop });
 }
 
+/// The virtual tracer of a tid, if it is virtual-traced.
+pub fn tracer_of(tid: i32) -> Option<i32> {
+    VTRACE
+        .lock()
+        .unwrap()
+        .tracees
+        .get(&tid)
+        .map(|t| t.tracer_tgid)
+}
+
 pub fn ppid_of(tid: i32) -> Option<i32> {
     VTRACE.lock().unwrap().ppids.get(&tid).copied()
 }

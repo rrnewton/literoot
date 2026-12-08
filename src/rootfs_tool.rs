@@ -3041,6 +3041,18 @@ impl RootfsTool {
                     }
                     SelfLink::Walk => {}
                 }
+                if let Some(fd) = self
+                    .try_open_status(
+                        guest,
+                        openat.dirfd(),
+                        &guest_path,
+                        CmdlineOpen::Openat(openat),
+                        openat.flags().bits() as u64,
+                    )
+                    .await?
+                {
+                    return Ok(fd);
+                }
                 // O_NOFOLLOW opens the final symlink itself (O_PATH) or
                 // fails ELOOP, and O_CREAT|O_EXCL fails EEXIST at it, so the
                 // final component is not followed here.
@@ -3146,6 +3158,18 @@ impl RootfsTool {
                         }
                     }
                     SelfLink::Walk => {}
+                }
+                if let Some(fd) = self
+                    .try_open_status(
+                        guest,
+                        libc::AT_FDCWD,
+                        &guest_path,
+                        CmdlineOpen::Open(open),
+                        open.flags().bits() as u64,
+                    )
+                    .await?
+                {
+                    return Ok(fd);
                 }
                 let host = if !follow {
                     self.translate_for(guest, libc::AT_FDCWD, &guest_path)?
@@ -4100,6 +4124,20 @@ impl RootfsTool {
                     }
                     Ok(SelfLink::Walk) => {}
                     Err(errno) => return self.openat2_arguments_first(guest, oa, errno.into()).await,
+                }
+                if !probe_first || self.openat2_guarded_probe(guest, oa).await? {
+                    if let Some(fd) = self
+                        .try_open_status(
+                            guest,
+                            oa.dirfd(),
+                            &guest_path,
+                            CmdlineOpen::Openat2(oa, how),
+                            how.flags,
+                        )
+                        .await?
+                    {
+                        return Ok(fd);
+                    }
                 }
                 let host = if !follow {
                     self.translate_for(guest, oa.dirfd(), &guest_path)
@@ -6844,6 +6882,120 @@ impl RootfsTool {
     ///
     /// The fallback is Ok(None) with the fallback line: the arm opens the
     /// kernel's own file.
+    /// Guest-visible TracerPid rule (design §4.5): the
+    /// virtual tracer when virtual-traced; literoot's pid
+    /// for a session-root guest (its parent is literoot, so
+    /// literoot is its semantic tracer, as proot is for
+    /// its root guests); else 0. Proot shows the substrate
+    /// pid for every guest; non-root guests here see 0,
+    /// closer to native.
+    fn guest_tracer_pid(pid: i32) -> Option<i32> {
+        if let Some(tracer) = crate::vtrace::tracer_of(pid) {
+            return Some(tracer);
+        }
+        let ppid = crate::vtrace::ppid_of(pid)?;
+        if ppid == std::process::id() as i32 {
+            Some(ppid)
+        } else {
+            Some(0)
+        }
+    }
+
+    /// Rewrite only the TracerPid line of a /proc status
+    /// body; every other byte is preserved.
+    fn rewrite_status_tracer_pid(content: &str, tracer_pid: i32) -> String {
+        let mut out = String::with_capacity(content.len());
+        for line in content.split_inclusive('\n') {
+            if line.starts_with("TracerPid:") {
+                out.push_str(&format!("TracerPid:\t{tracer_pid}\n"));
+            } else {
+                out.push_str(line);
+            }
+        }
+        out
+    }
+
+    /// The pid a guest-absolute /proc status path names:
+    /// /proc/<pid>/status, /proc/self/status,
+    /// /proc/thread-self/status, and the task/<tid> forms.
+    /// Returns (tgid, tid) with tid == tgid for process
+    /// status.
+    fn proc_status_ids(abs: &std::path::Path, guest_pid: i32, guest_tid: i32) -> Option<(i32, i32)> {
+        let comps: Vec<String> = abs
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(os) => os.to_str().map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        if comps.first().map(String::as_str) != Some("proc") {
+            return None;
+        }
+        let pid_of = |s: &str| -> Option<i32> {
+            match s {
+                "self" => Some(guest_pid),
+                "thread-self" => Some(guest_pid),
+                _ => s.parse::<i32>().ok().filter(|p| *p > 0),
+            }
+        };
+        match comps.len() {
+            3 if comps[2] == "status" => {
+                let pid = pid_of(&comps[1])?;
+                let tid = if comps[1] == "thread-self" { guest_tid } else { pid };
+                Some((pid, tid))
+            }
+            5 if comps[2] == "task" && comps[4] == "status" => {
+                let pid = pid_of(&comps[1])?;
+                let tid = comps[3].parse::<i32>().ok().filter(|p| *p > 0)?;
+                Some((pid, tid))
+            }
+            _ => None,
+        }
+    }
+
+    /// Serve a guest /proc status open with a virtualized
+    /// TracerPid, or None to fall through to the host file
+    /// (not a guest status path, O_PATH, or route off).
+    /// Content is a snapshot at open time, like the
+    /// synthesized cmdline; O_PATH and fd-reopen paths are
+    /// not covered (known gaps, see commit message).
+    async fn try_open_status<T: Guest<Self>>(
+        &self,
+        guest: &mut T,
+        dirfd: i32,
+        guest_path: &std::path::Path,
+        call: CmdlineOpen<T>,
+        flags: u64,
+    ) -> Result<Option<i64>, Error> {
+        if flags & (libc::O_PATH as u64) != 0 {
+            return Ok(None);
+        }
+        let abs = {
+            let st = self.state.lock().unwrap();
+            self.guest_abs(guest, &st, dirfd, guest_path)
+        };
+        let Some((pid, tid)) =
+            Self::proc_status_ids(&abs, guest.pid().as_raw(), guest.tid().as_raw())
+        else {
+            return Ok(None);
+        };
+        let Some(tracer_pid) = Self::guest_tracer_pid(tid).or_else(|| Self::guest_tracer_pid(pid))
+        else {
+            return Ok(None);
+        };
+        let host_status = if tid == pid {
+            format!("/proc/{pid}/status")
+        } else {
+            format!("/proc/{pid}/task/{tid}/status")
+        };
+        let Ok(content) = std::fs::read_to_string(&host_status) else {
+            return Ok(None);
+        };
+        let rewritten = Self::rewrite_status_tracer_pid(&content, tracer_pid);
+        self.open_cmdline_via_tracer(guest, rewritten.as_bytes(), call)
+            .await
+    }
+
     async fn open_cmdline_via_tracer<T: Guest<Self>>(
         &self,
         guest: &mut T,
@@ -10958,6 +11110,68 @@ mod seams;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn status_tracer_pid_rewrite_only_line() {
+        let body = "Name:\ttrue\nPid:\t4242\nTracerPid:\t999\nState:\tS\n";
+        let out = super::RootfsTool::rewrite_status_tracer_pid(body, 0);
+        assert_eq!(out, "Name:\ttrue\nPid:\t4242\nTracerPid:\t0\nState:\tS\n");
+        // Byte-identical apart from the TracerPid line:
+        // stripping that line from both gives equal text.
+        let strip = |s: &str| {
+            s.lines()
+                .filter(|l| !l.starts_with("TracerPid:"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(strip(body), strip(&out));
+    }
+
+    #[test]
+    fn status_tracer_pid_rule_cases() {
+        // Session root: ppid is literoot's own pid.
+        let me = std::process::id() as i32;
+        crate::vtrace::note_thread_start(424_501, me);
+        assert_eq!(super::RootfsTool::guest_tracer_pid(424_501), Some(me));
+        // Non-root untraced: 0.
+        crate::vtrace::note_thread_start(424_502, 424_501);
+        assert_eq!(super::RootfsTool::guest_tracer_pid(424_502), Some(0));
+        // Unknown process: no intercept.
+        assert_eq!(super::RootfsTool::guest_tracer_pid(424_599), None);
+        // Path forms.
+        assert_eq!(
+            super::RootfsTool::proc_status_ids(
+                std::path::Path::new("/proc/self/status"),
+                10,
+                11
+            ),
+            Some((10, 10))
+        );
+        assert_eq!(
+            super::RootfsTool::proc_status_ids(
+                std::path::Path::new("/proc/thread-self/status"),
+                10,
+                11
+            ),
+            Some((10, 11))
+        );
+        assert_eq!(
+            super::RootfsTool::proc_status_ids(
+                std::path::Path::new("/proc/77/task/78/status"),
+                10,
+                11
+            ),
+            Some((77, 78))
+        );
+        assert_eq!(
+            super::RootfsTool::proc_status_ids(
+                std::path::Path::new("/proc/77/cmdline"),
+                10,
+                11
+            ),
+            None
+        );
+    }
+
     #[test]
     fn job_stop_probe_keeps_wuntraced() {
         use reverie::syscalls::WaitPidFlag;
