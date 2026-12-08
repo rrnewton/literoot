@@ -529,7 +529,11 @@ pub fn find_report(
         if let Some(raw) = t.exited {
             return Some(WaitReport { tid: *tid, status: raw, exited: true });
         }
-        if want_stopped && !t.reported {
+        // Ptrace stops report regardless of WUNTRACED; the
+        // want_stopped parameter is retained for call-site
+        // clarity but does not gate virtual stops.
+        let _ = want_stopped;
+        if !t.reported {
             if let Some(stop) = t.stop {
                 let status = ((stop.event as i32) << 16) | (stop.sig << 8) | 0x7f;
                 return Some(WaitReport { tid: *tid, status, exited: false });
@@ -617,3 +621,33 @@ fn vm_rw(tid: i32, addr: u64, buf: &mut [u8], read: bool) -> Result<usize, Errno
     Ok(n as usize)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ptrace stops report to the tracer without WUNTRACED:
+    /// find_report must return a parked stop for spec -1 even
+    /// when the caller passed want_stopped=false (the a1
+    /// exec-trap wedge: waitpid(-1, 0) never saw the stop).
+    #[test]
+    fn ptrace_stop_reports_without_wuntraced() {
+        let (tracer, tid) = (424_242, 424_243);
+        {
+            let mut reg = VTRACE.lock().unwrap();
+            let mut t = VTracee::new(tracer, tracer);
+            t.stop = Some(VStop { sig: libc::SIGTRAP, event: EVENT_EXEC });
+            reg.tracees.insert(tid, t);
+        }
+        let rep = find_report(tracer, -1, false, false, false);
+        {
+            let mut reg = VTRACE.lock().unwrap();
+            reg.tracees.remove(&tid);
+        }
+        let rep = rep.expect("a ptrace stop reports without WUNTRACED");
+        assert_eq!(rep.tid, tid);
+        assert!(!rep.exited);
+        assert_eq!(libc::WSTOPSIG(rep.status), libc::SIGTRAP);
+        assert_eq!((rep.status >> 16) as u32, EVENT_EXEC);
+    }
+}
