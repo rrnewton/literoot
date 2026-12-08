@@ -5500,37 +5500,45 @@ impl RootfsTool {
         swallow_self_stop: bool,
     ) -> Option<Result<i64, Error>> {
         let self_tid = guest.tid().as_raw();
-        if swallow_self_stop {
-            note_guest_refusal(GuestKind::SelfStop);
-            return Some(Ok(0));
-        }
-        if sig == libc::SIGKILL && target_tid > 0 && crate::vtrace::kill_tracee(target_tid) {
-            // Stopped tracee resumed to die; the death
-            // proceeds through its signal path.
-            return Some(Ok(0));
-        }
-        if sig == libc::SIGCONT && target_tid > 0 {
-            crate::vtrace::jobstop_cont(target_tid);
-            return None;
-        }
-        if sig == libc::SIGSTOP {
-            // Reverie suppresses SIGSTOP delivery: a traced
-            // target's stop is synthesized here (self: park
-            // now; other: at its next dispatch).
-            if crate::vtrace::is_traced(target_tid) {
-                if target_tid == self_tid {
-                    self.vtrace_park_sigstop(guest).await;
+        use crate::vtrace::KillAction;
+        match crate::vtrace::kill_signal_action(
+            target_tid,
+            self_tid,
+            sig,
+            crate::vtrace::is_traced(target_tid),
+            swallow_self_stop,
+        ) {
+            KillAction::Swallow => {
+                note_guest_refusal(GuestKind::SelfStop);
+                Some(Ok(0))
+            }
+            KillAction::KillTracee => {
+                if crate::vtrace::kill_tracee(target_tid) {
+                    // Stopped tracee resumed to die; the
+                    // death proceeds through its signal path.
+                    Some(Ok(0))
                 } else {
-                    crate::vtrace::set_pending_stop(target_tid);
+                    None
                 }
-                return Some(Ok(0));
             }
-            if target_tid == self_tid {
+            KillAction::ContInject => {
+                crate::vtrace::jobstop_cont(target_tid);
+                None
+            }
+            KillAction::ParkSigstop => {
+                self.vtrace_park_sigstop(guest).await;
+                Some(Ok(0))
+            }
+            KillAction::PendingStop => {
+                crate::vtrace::set_pending_stop(target_tid);
+                Some(Ok(0))
+            }
+            KillAction::ParkJobstop => {
                 self.vtrace_park_jobstop(guest).await;
-                return Some(Ok(0));
+                Some(Ok(0))
             }
+            KillAction::Inject => None,
         }
-        None
     }
 
     /// Park the calling tracee in a SIGSTOP stop (or

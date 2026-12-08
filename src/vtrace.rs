@@ -309,6 +309,51 @@ pub fn ppid_of(tid: i32) -> Option<i32> {
     VTRACE.lock().unwrap().ppids.get(&tid).copied()
 }
 
+/// What kill/tgkill/tkill synthesis should do for a
+/// (target, sig) pair, decided purely from registry facts
+/// so the tgkill path is unit-testable without a Guest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KillAction {
+    Swallow,
+    KillTracee,
+    ContInject,
+    ParkSigstop,
+    PendingStop,
+    ParkJobstop,
+    Inject,
+}
+
+pub fn kill_signal_action(
+    target_tid: i32,
+    self_tid: i32,
+    sig: i32,
+    target_traced: bool,
+    swallow_self_stop: bool,
+) -> KillAction {
+    if swallow_self_stop {
+        return KillAction::Swallow;
+    }
+    if sig == libc::SIGKILL && target_tid > 0 {
+        return KillAction::KillTracee;
+    }
+    if sig == libc::SIGCONT && target_tid > 0 {
+        return KillAction::ContInject;
+    }
+    if sig == libc::SIGSTOP {
+        if target_traced {
+            return if target_tid == self_tid {
+                KillAction::ParkSigstop
+            } else {
+                KillAction::PendingStop
+            };
+        }
+        if target_tid == self_tid {
+            return KillAction::ParkJobstop;
+        }
+    }
+    KillAction::Inject
+}
+
 pub fn note_tid(tid: i32) {
     VTRACE.lock().unwrap().known.insert(tid);
 }
@@ -943,6 +988,45 @@ mod tests {
     /// find_report must return a parked stop for spec -1 even
     /// when the caller passed want_stopped=false (the a1
     /// exec-trap wedge: waitpid(-1, 0) never saw the stop).
+    #[test]
+    fn tgkill_sigstop_self_parks() {
+        // tgkill(SIGSTOP) to self, traced: park as a
+        // signal-delivery stop (the nested-Reverie spawn
+        // path), never inject.
+        assert_eq!(
+            kill_signal_action(7, 7, libc::SIGSTOP, true, false),
+            KillAction::ParkSigstop
+        );
+        assert_eq!(
+            kill_signal_action(7, 7, libc::SIGSTOP, false, false),
+            KillAction::ParkJobstop
+        );
+        assert_eq!(
+            kill_signal_action(8, 7, libc::SIGSTOP, true, false),
+            KillAction::PendingStop
+        );
+        assert_eq!(
+            kill_signal_action(8, 7, libc::SIGSTOP, false, false),
+            KillAction::Inject
+        );
+        assert_eq!(
+            kill_signal_action(7, 7, libc::SIGSTOP, true, true),
+            KillAction::Swallow
+        );
+        assert_eq!(
+            kill_signal_action(8, 7, libc::SIGCONT, false, false),
+            KillAction::ContInject
+        );
+        assert_eq!(
+            kill_signal_action(8, 7, libc::SIGKILL, true, false),
+            KillAction::KillTracee
+        );
+        assert_eq!(
+            kill_signal_action(8, 7, libc::SIGUSR1, true, false),
+            KillAction::Inject
+        );
+    }
+
     #[test]
     fn cld_siginfo_carries_trapped_fields() {
         let n = CldNotify { code: libc::CLD_TRAPPED, status: 5, pid: 4242 };
