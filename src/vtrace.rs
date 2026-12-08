@@ -139,6 +139,10 @@ impl VTracee {
 #[derive(Default)]
 pub struct Registry {
     pub tracees: HashMap<i32, VTracee>,
+    /// Exits observed before any tracee entry existed (a
+    /// fork child can run and exit before its parent's fork
+    /// handler registers it): tid -> raw wait status.
+    pub exited_tids: HashMap<i32, i32>,
     /// Every guest tid the Tool has seen (attach target check).
     pub known: std::collections::HashSet<i32>,
 }
@@ -517,6 +521,8 @@ pub fn note_exit(tid: i32, raw_status: i32) {
             if t.exited.is_none() {
                 t.exited = Some(raw_status);
             }
+        } else {
+            reg.exited_tids.insert(tid, raw_status);
         }
         reg.known.remove(&tid);
     }
@@ -545,7 +551,13 @@ pub fn note_fork_child(parent_tid: i32, child_tid: i32, event: u32) -> Option<u3
     }
     let mut child = VTracee::new(tracer_tgid, tracer_tid);
     child.options = opts;
-    child.stop = Some(VStop { sig: libc::SIGSTOP, event: 0 });
+    if let Some(raw) = reg.exited_tids.remove(&child_tid) {
+        // The child ran and exited before registration: its
+        // initial stop is moot, the exit report stands.
+        child.exited = Some(raw);
+    } else {
+        child.stop = Some(VStop { sig: libc::SIGSTOP, event: 0 });
+    }
     reg.tracees.insert(child_tid, child);
     drop(reg);
     wake_all();
@@ -606,6 +618,7 @@ pub fn consume_report(tid: i32, exited: bool) {
     let mut reg = VTRACE.lock().unwrap();
     if exited {
         reg.tracees.remove(&tid);
+        reg.exited_tids.remove(&tid);
     } else if let Some(t) = reg.tracees.get_mut(&tid) {
         t.reported = true;
     }
