@@ -2792,11 +2792,49 @@ impl Tool for RootfsTool {
             if fork_like && vt_skip.is_none() {
                 if let Ok(child) = result {
                     if child > 0 {
+                        // The kernel's clone-event rule: VFORK
+                        // for CLONE_VFORK, FORK when the exit
+                        // signal is SIGCHLD (glibc fork), else
+                        // CLONE.
                         let event = match vt_nr {
                             #[cfg(target_arch = "x86_64")]
                             reverie::syscalls::Sysno::fork => crate::vtrace::EVENT_FORK,
                             #[cfg(target_arch = "x86_64")]
                             reverie::syscalls::Sysno::vfork => crate::vtrace::EVENT_VFORK,
+                            reverie::syscalls::Sysno::clone => {
+                                let flags = vt_args[0];
+                                if flags & libc::CLONE_VFORK as u64 != 0 {
+                                    crate::vtrace::EVENT_VFORK
+                                } else if flags & 0xff == libc::SIGCHLD as u64 {
+                                    crate::vtrace::EVENT_FORK
+                                } else {
+                                    crate::vtrace::EVENT_CLONE
+                                }
+                            }
+                            reverie::syscalls::Sysno::clone3 => {
+                                // clone_args: flags@0, exit_signal@32.
+                                let mut raw = [0u8; 40];
+                                let read_ok = reverie::syscalls::AddrMut::from_ptr(
+                                    vt_args[0] as *mut u8,
+                                )
+                                .map(|ptr| guest.memory().read_exact(ptr, &mut raw).is_ok())
+                                .unwrap_or(false);
+                                let (flags, exit_signal) = if read_ok {
+                                    (
+                                        u64::from_ne_bytes(raw[0..8].try_into().unwrap()),
+                                        u64::from_ne_bytes(raw[32..40].try_into().unwrap()),
+                                    )
+                                } else {
+                                    (0, 0)
+                                };
+                                if flags & libc::CLONE_VFORK as u64 != 0 {
+                                    crate::vtrace::EVENT_VFORK
+                                } else if exit_signal == libc::SIGCHLD as u64 {
+                                    crate::vtrace::EVENT_FORK
+                                } else {
+                                    crate::vtrace::EVENT_CLONE
+                                }
+                            }
                             _ => crate::vtrace::EVENT_CLONE,
                         };
                         fork_event = crate::vtrace::note_fork_child(vt_tid, child as i32, event)
@@ -2827,6 +2865,12 @@ impl Tool for RootfsTool {
                     vt_nr,
                     reverie::syscalls::Sysno::exit | reverie::syscalls::Sysno::exit_group
                 )
+                // A successful execve has no syscall-exit stop:
+                // the post-exec SIGTRAP replaces it.
+                && !(matches!(
+                    vt_nr,
+                    reverie::syscalls::Sysno::execve | reverie::syscalls::Sysno::execveat
+                ) && result.is_ok())
             {
                 let (ret, is_error) = match &result {
                     Ok(v) => (*v, false),
