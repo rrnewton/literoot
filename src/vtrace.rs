@@ -1,0 +1,556 @@
+//! Virtual guest-ptrace emulation on the ptrace backend.
+//!
+//! The kernel tracer slot of every guest task is held by Reverie,
+//! so a guest `ptrace(TRACEME)` injected to the kernel fails
+//! EPERM. Instead of forwarding, literoot keeps a virtual tracer
+//! registry: guest ptrace requests are served here, and stop
+//! reports are synthesized into the tracer's `wait4`/`waitid`.
+//! A stopped tracee parks inside its own Tool handler (its task
+//! stays ptrace-stopped by Reverie meanwhile); the tracer's
+//! resume request notifies it. Memory peeks/pokes go through
+//! `process_vm_readv`/`process_vm_writev` from the Tool process
+//! (the real ptracer) against the stopped tracee.
+//!
+//! Locks are never held across an await: handlers clone the
+//! per-tracee `Notify` out of the registry, park on it, and
+//! re-lock to collect the resume decision.
+
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+
+use reverie::syscalls::Errno;
+use tokio::sync::Notify;
+
+// PTRACE_EVENT_* values (status >> 16).
+pub const EVENT_FORK: u32 = 1;
+pub const EVENT_VFORK: u32 = 2;
+pub const EVENT_CLONE: u32 = 3;
+pub const EVENT_EXEC: u32 = 4;
+pub const EVENT_VFORK_DONE: u32 = 5;
+pub const EVENT_EXIT: u32 = 6;
+pub const EVENT_SECCOMP: u32 = 7;
+
+// PTRACE_O_* option bits (u64 mask in SETOPTIONS data).
+pub const O_TRACESYSGOOD: u64 = 0x1;
+pub const O_TRACEFORK: u64 = 0x2;
+pub const O_TRACEVFORK: u64 = 0x4;
+pub const O_TRACECLONE: u64 = 0x8;
+pub const O_TRACEEXEC: u64 = 0x10;
+pub const O_TRACEVFORKDONE: u64 = 0x20;
+pub const O_TRACEEXIT: u64 = 0x40;
+pub const O_TRACESECCOMP: u64 = 0x80;
+pub const O_EXITKILL: u64 = 0x100000;
+pub const O_SUSPEND_SECCOMP: u64 = 0x200000;
+pub const KNOWN_OPTIONS: u64 = O_TRACESYSGOOD
+    | O_TRACEFORK
+    | O_TRACEVFORK
+    | O_TRACECLONE
+    | O_TRACEEXEC
+    | O_TRACEVFORKDONE
+    | O_TRACEEXIT
+    | O_TRACESECCOMP
+    | O_EXITKILL
+    | O_SUSPEND_SECCOMP;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resume {
+    Cont,
+    Syscall,
+    Step,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct VStop {
+    pub sig: i32,
+    pub event: u32,
+}
+
+/// Syscall-stop detail for PTRACE_GET_SYSCALL_INFO.
+#[derive(Clone, Copy, Debug)]
+pub struct SyscallInfo {
+    /// 0 = entry, 1 = exit (PTRACE_SYSCALL_INFO_*).
+    pub op: u8,
+    pub nr: i64,
+    pub args: [u64; 6],
+    pub ret: i64,
+    pub is_error: bool,
+}
+
+#[derive(Debug)]
+pub struct VTracee {
+    pub tracer_tgid: i32,
+    pub tracer_tid: i32,
+    pub options: u64,
+    pub stop: Option<VStop>,
+    /// Resume mode chosen by the tracer's last resume request.
+    pub resume: Resume,
+    /// Signal to deliver on resume (0 = suppress).
+    pub resume_sig: i32,
+    /// Set by a resume request; the parked tracee clears it.
+    pub resumed: bool,
+    pub notify: Arc<Notify>,
+    pub regs: Option<libc::user_regs_struct>,
+    pub syscall_info: Option<SyscallInfo>,
+    pub siginfo: Option<[u8; 128]>,
+    pub event_msg: u64,
+    /// Raw wait status once the task exited (not yet reported).
+    pub exited: Option<i32>,
+    pub seized: bool,
+    pub interrupt_pending: bool,
+}
+
+impl VTracee {
+    fn new(tracer_tgid: i32, tracer_tid: i32) -> Self {
+        Self {
+            tracer_tgid,
+            tracer_tid,
+            options: 0,
+            stop: None,
+            resume: Resume::Cont,
+            resume_sig: 0,
+            resumed: false,
+            notify: Arc::new(Notify::new()),
+            regs: None,
+            syscall_info: None,
+            siginfo: None,
+            event_msg: 0,
+            exited: None,
+            seized: false,
+            interrupt_pending: false,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Registry {
+    pub tracees: HashMap<i32, VTracee>,
+    /// Every guest tid the Tool has seen (attach target check).
+    pub known: std::collections::HashSet<i32>,
+}
+
+pub static VTRACE: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
+/// Wakes parked wait4/waitid handlers on any registry change.
+pub static VT_WAKE: LazyLock<Notify> = LazyLock::new(Notify::new);
+
+fn wake_all() {
+    VT_WAKE.notify_waiters();
+}
+
+pub fn note_tid(tid: i32) {
+    VTRACE.lock().unwrap().known.insert(tid);
+}
+
+pub fn is_known(tid: i32) -> bool {
+    VTRACE.lock().unwrap().known.contains(&tid)
+}
+
+/// Does this process currently trace any virtual tracee?
+pub fn has_tracees(tracer_tgid: i32) -> bool {
+    VTRACE
+        .lock()
+        .unwrap()
+        .tracees
+        .values()
+        .any(|t| t.tracer_tgid == tracer_tgid)
+}
+
+pub fn is_traced(tid: i32) -> bool {
+    VTRACE.lock().unwrap().tracees.contains_key(&tid)
+}
+
+/// TRACEME: the caller becomes traced by its parent thread
+/// group. EPERM when a different tracer already owns it.
+pub fn traceme(tid: i32, tgid: i32, ppid: i32) -> Result<(), Errno> {
+    let mut reg = VTRACE.lock().unwrap();
+    if let Some(t) = reg.tracees.get(&tid) {
+        if t.tracer_tgid != ppid {
+            return Err(Errno::EPERM);
+        }
+        return Ok(());
+    }
+    // The tracer thread is the parent process's main thread as
+    // far as the kernel tracer identity goes; wait matching is
+    // by tgid.
+    reg.tracees.insert(tid, VTracee::new(ppid, ppid));
+    drop(reg);
+    wake_all();
+    Ok(())
+}
+
+/// ATTACH/SEIZE: register the caller as tracer of `target`.
+/// Returns true when a SIGSTOP stop must be synthesized via a
+/// host SIGSTOP (ATTACH), false for SEIZE.
+pub fn attach(
+    tracer_tid: i32,
+    tracer_tgid: i32,
+    target: i32,
+    seize: bool,
+) -> Result<bool, Errno> {
+    let mut reg = VTRACE.lock().unwrap();
+    if !reg.known.contains(&target) {
+        return Err(Errno::ESRCH);
+    }
+    if let Some(t) = reg.tracees.get(&target) {
+        if t.tracer_tgid != tracer_tgid {
+            return Err(Errno::EPERM);
+        }
+        return Ok(false);
+    }
+    let mut vt = VTracee::new(tracer_tgid, tracer_tid);
+    vt.seized = seize;
+    reg.tracees.insert(target, vt);
+    drop(reg);
+    wake_all();
+    Ok(!seize)
+}
+
+fn owned_mut<'a>(
+    reg: &'a mut Registry,
+    tracer_tgid: i32,
+    tid: i32,
+) -> Result<&'a mut VTracee, Errno> {
+    match reg.tracees.get_mut(&tid) {
+        Some(t) if t.tracer_tgid == tracer_tgid && t.exited.is_none() => Ok(t),
+        _ => Err(Errno::ESRCH),
+    }
+}
+
+pub fn setoptions(tracer_tgid: i32, tid: i32, opts: u64) -> Result<(), Errno> {
+    if opts & !KNOWN_OPTIONS != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let mut reg = VTRACE.lock().unwrap();
+    owned_mut(&mut reg, tracer_tgid, tid)?.options = opts;
+    Ok(())
+}
+
+/// CONT/SYSCALL/SYSEMU/SINGLESTEP: record the resume decision
+/// and wake the parked tracee. The tracee must be stopped.
+pub fn resume(
+    tracer_tgid: i32,
+    tid: i32,
+    mode: Resume,
+    sig: i32,
+) -> Result<Arc<Notify>, Errno> {
+    let notify = {
+        let mut reg = VTRACE.lock().unwrap();
+        let t = owned_mut(&mut reg, tracer_tgid, tid)?;
+        if t.stop.is_none() {
+            return Err(Errno::ESRCH);
+        }
+        t.resume = mode;
+        t.resume_sig = sig;
+        t.resumed = true;
+        t.notify.clone()
+    };
+    notify.notify_waiters();
+    wake_all();
+    Ok(notify)
+}
+
+pub fn detach(tracer_tgid: i32, tid: i32, sig: i32) -> Result<(), Errno> {
+    let notify = {
+        let mut reg = VTRACE.lock().unwrap();
+        let t = owned_mut(&mut reg, tracer_tgid, tid)?;
+        t.resume = Resume::Cont;
+        t.resume_sig = sig;
+        t.resumed = true;
+        let n = t.notify.clone();
+        reg.tracees.remove(&tid);
+        n
+    };
+    notify.notify_waiters();
+    wake_all();
+    Ok(())
+}
+
+pub fn event_msg(tracer_tgid: i32, tid: i32) -> Result<u64, Errno> {
+    let mut reg = VTRACE.lock().unwrap();
+    Ok(owned_mut(&mut reg, tracer_tgid, tid)?.event_msg)
+}
+
+pub fn set_interrupt(tracer_tgid: i32, tid: i32) -> Result<(), Errno> {
+    let mut reg = VTRACE.lock().unwrap();
+    let t = owned_mut(&mut reg, tracer_tgid, tid)?;
+    if !t.seized {
+        return Err(Errno::EIO);
+    }
+    t.interrupt_pending = true;
+    Ok(())
+}
+
+/// What a park returns to the tracee handler.
+pub struct ParkOutcome {
+    pub mode: Resume,
+    pub sig: i32,
+}
+
+/// Park the calling tracee in a stop: record the stop, snapshot
+/// regs, wake waiters, and await the tracer's resume decision.
+/// `regs` is the tracee's current register snapshot (taken by
+/// the caller from its Guest). On return, `regs_out` carries
+/// any SETREGS the tracer applied meanwhile.
+pub async fn park(
+    tid: i32,
+    stop: VStop,
+    regs: libc::user_regs_struct,
+    syscall_info: Option<SyscallInfo>,
+    siginfo: Option<[u8; 128]>,
+    event_msg: u64,
+) -> ParkOutcome {
+    let notify = {
+        let mut reg = VTRACE.lock().unwrap();
+        let Some(t) = reg.tracees.get_mut(&tid) else {
+            return ParkOutcome { mode: Resume::Cont, sig: 0 };
+        };
+        t.stop = Some(stop);
+        t.regs = Some(regs);
+        if syscall_info.is_some() {
+            t.syscall_info = syscall_info;
+        }
+        if siginfo.is_some() {
+            t.siginfo = siginfo;
+        }
+        t.event_msg = event_msg;
+        t.resumed = false;
+        t.notify.clone()
+    };
+    wake_all();
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        // Register interest before checking, so a resume that
+        // lands between the check and the await is not lost.
+        notified.as_mut().enable();
+        {
+            let mut reg = VTRACE.lock().unwrap();
+            match reg.tracees.get_mut(&tid) {
+                Some(t) if t.resumed => {
+                    let out = ParkOutcome { mode: t.resume, sig: t.resume_sig };
+                    t.stop = None;
+                    t.resumed = false;
+                    return out;
+                }
+                Some(_) => {}
+                None => return ParkOutcome { mode: Resume::Cont, sig: 0 },
+            }
+        }
+        notified.await;
+    }
+}
+
+/// The regs snapshot a SETREGS/SETREGSET may have replaced
+/// while the tracee was parked.
+pub fn take_regs(tid: i32) -> Option<libc::user_regs_struct> {
+    VTRACE.lock().unwrap().tracees.get(&tid).and_then(|t| t.regs)
+}
+
+pub fn get_regs(tracer_tgid: i32, tid: i32) -> Result<libc::user_regs_struct, Errno> {
+    let mut reg = VTRACE.lock().unwrap();
+    let t = owned_mut(&mut reg, tracer_tgid, tid)?;
+    t.regs.ok_or(Errno::ESRCH)
+}
+
+pub fn set_regs(
+    tracer_tgid: i32,
+    tid: i32,
+    regs: libc::user_regs_struct,
+) -> Result<(), Errno> {
+    let mut reg = VTRACE.lock().unwrap();
+    owned_mut(&mut reg, tracer_tgid, tid)?.regs = Some(regs);
+    Ok(())
+}
+
+pub fn get_syscall_info(tracer_tgid: i32, tid: i32) -> Result<SyscallInfo, Errno> {
+    let mut reg = VTRACE.lock().unwrap();
+    let t = owned_mut(&mut reg, tracer_tgid, tid)?;
+    t.syscall_info.ok_or(Errno::ESRCH)
+}
+
+pub fn get_siginfo(tracer_tgid: i32, tid: i32) -> Result<[u8; 128], Errno> {
+    let mut reg = VTRACE.lock().unwrap();
+    let t = owned_mut(&mut reg, tracer_tgid, tid)?;
+    t.siginfo.ok_or(Errno::ESRCH)
+}
+
+pub fn set_siginfo(tracer_tgid: i32, tid: i32, info: [u8; 128]) -> Result<(), Errno> {
+    let mut reg = VTRACE.lock().unwrap();
+    owned_mut(&mut reg, tracer_tgid, tid)?.siginfo = Some(info);
+    Ok(())
+}
+
+/// Record a task exit: every traced tid of the process gets
+/// the raw wait status; waiters wake. Untraced exits also wake
+/// waiters (a blocking wait may reap a real child).
+pub fn note_exit(tid: i32, raw_status: i32) {
+    {
+        let mut reg = VTRACE.lock().unwrap();
+        if let Some(t) = reg.tracees.get_mut(&tid) {
+            if t.exited.is_none() {
+                t.exited = Some(raw_status);
+            }
+        }
+        reg.known.remove(&tid);
+    }
+    wake_all();
+}
+
+/// A fork/clone child of a traced parent: with the matching
+/// TRACE* option the child is auto-traced by the same tracer
+/// and starts stopped (SIGSTOP), and the parent gets an event
+/// stop. Returns Some(event) when the parent must park.
+pub fn note_fork_child(parent_tid: i32, child_tid: i32, event: u32) -> Option<u32> {
+    let mut reg = VTRACE.lock().unwrap();
+    reg.known.insert(child_tid);
+    let (tracer_tgid, tracer_tid, opts) = match reg.tracees.get(&parent_tid) {
+        Some(t) => (t.tracer_tgid, t.tracer_tid, t.options),
+        None => return None,
+    };
+    let want = match event {
+        EVENT_FORK => O_TRACEFORK,
+        EVENT_VFORK => O_TRACEVFORK,
+        EVENT_CLONE => O_TRACECLONE,
+        _ => 0,
+    };
+    if opts & want == 0 {
+        return None;
+    }
+    let mut child = VTracee::new(tracer_tgid, tracer_tid);
+    child.options = opts;
+    child.stop = Some(VStop { sig: libc::SIGSTOP, event: 0 });
+    reg.tracees.insert(child_tid, child);
+    drop(reg);
+    wake_all();
+    Some(event)
+}
+
+/// One wait-report candidate for a tracer.
+pub struct WaitReport {
+    pub tid: i32,
+    pub status: i32,
+    pub exited: bool,
+}
+
+/// Find (without consuming) a report matching a wait spec.
+/// `spec_pid`: -1 any, >0 one tid, 0 = caller's pgid (matched
+/// as any: pgid tracking is out of scope, __WALL covers the
+/// suite), < -1 pgid (same). `wall`: include clone children
+/// (all virtual tracees are treated as waitable children of
+/// their tracer; non-child ATTACH tracees need __WALL).
+pub fn find_report(
+    tracer_tgid: i32,
+    spec_pid: i32,
+    want_stopped: bool,
+    want_continued: bool,
+    wall: bool,
+) -> Option<WaitReport> {
+    let reg = VTRACE.lock().unwrap();
+    for (tid, t) in reg.tracees.iter() {
+        if t.tracer_tgid != tracer_tgid {
+            continue;
+        }
+        if spec_pid > 0 && *tid != spec_pid {
+            continue;
+        }
+        if let Some(raw) = t.exited {
+            return Some(WaitReport { tid: *tid, status: raw, exited: true });
+        }
+        if want_stopped {
+            if let Some(stop) = t.stop {
+                let status = ((stop.event as i32) << 16) | (stop.sig << 8) | 0x7f;
+                return Some(WaitReport { tid: *tid, status, exited: false });
+            }
+        }
+        let _ = (want_continued, wall);
+    }
+    None
+}
+
+/// Consume a report: exits remove the entry; stops stay until
+/// resumed (a second wait without resume re-reports? kernel
+/// reports a stop once, then waits again only after resume;
+/// the stop stays recorded but `reported` tracking is folded
+/// into `resumed`: after reporting, mark the stop consumed by
+/// clearing it into a held state).
+pub fn consume_report(tid: i32, exited: bool) {
+    let mut reg = VTRACE.lock().unwrap();
+    if exited {
+        reg.tracees.remove(&tid);
+    } else if let Some(t) = reg.tracees.get_mut(&tid) {
+        // The stop is now reported; the tracee stays parked
+        // (its handler loop waits on `resumed`), but a repeated
+        // wait must not report the same stop twice. Move the
+        // stop into event_msg-adjacent held state: clear stop
+        // and remember via resumed=false + stop=None + a
+        // sentinel: reuse `interrupt_pending` is wrong; use stop
+        // sig 0 as "reported, still parked".
+        if let Some(stop) = t.stop {
+            t.stop = Some(VStop { sig: 0, event: stop.event });
+        }
+    }
+}
+
+/// A stopped tracee whose stop was already reported still
+/// counts as stopped for resume validation.
+pub fn is_stopped(tid: i32) -> bool {
+    VTRACE
+        .lock()
+        .unwrap()
+        .tracees
+        .get(&tid)
+        .map(|t| t.stop.is_some() && t.exited.is_none())
+        .unwrap_or(false)
+}
+
+pub fn resume_mode(tid: i32) -> Option<Resume> {
+    VTRACE.lock().unwrap().tracees.get(&tid).map(|t| t.resume)
+}
+
+pub fn options_of(tid: i32) -> u64 {
+    VTRACE.lock().unwrap().tracees.get(&tid).map(|t| t.options).unwrap_or(0)
+}
+
+pub fn take_interrupt(tid: i32) -> bool {
+    let mut reg = VTRACE.lock().unwrap();
+    match reg.tracees.get_mut(&tid) {
+        Some(t) if t.interrupt_pending => {
+            t.interrupt_pending = false;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// process_vm_readv/writev against a stopped tracee, from the
+/// Tool process (the real ptracer). Returns bytes transferred.
+pub fn vm_read(tid: i32, addr: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+    vm_rw(tid, addr, buf, true)
+}
+
+pub fn vm_write(tid: i32, addr: u64, buf: &[u8]) -> Result<usize, Errno> {
+    let mut tmp = buf.to_vec();
+    vm_rw(tid, addr, &mut tmp, false)
+}
+
+fn vm_rw(tid: i32, addr: u64, buf: &mut [u8], read: bool) -> Result<usize, Errno> {
+    let local = libc::iovec {
+        iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+        iov_len: buf.len(),
+    };
+    let remote = libc::iovec {
+        iov_base: addr as *mut libc::c_void,
+        iov_len: buf.len(),
+    };
+    let n = unsafe {
+        if read {
+            libc::process_vm_readv(tid, &local, 1, &remote, 1, 0)
+        } else {
+            libc::process_vm_writev(tid, &local, 1, &remote, 1, 0)
+        }
+    };
+    if n < 0 {
+        return Err(Errno::new(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)));
+    }
+    Ok(n as usize)
+}
+
