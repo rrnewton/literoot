@@ -221,7 +221,7 @@ pub fn attach(
     Ok(!seize)
 }
 
-fn owned_mut<'a>(
+fn owned_mut_raw<'a>(
     reg: &'a mut Registry,
     tracer_tgid: i32,
     tid: i32,
@@ -232,12 +232,27 @@ fn owned_mut<'a>(
     }
 }
 
+/// owned_mut for operations that need a stopped tracee
+/// (regs, memory, syscall info): ESRCH while running, as
+/// the kernel answers.
+fn owned_stopped<'a>(
+    reg: &'a mut Registry,
+    tracer_tgid: i32,
+    tid: i32,
+) -> Result<&'a mut VTracee, Errno> {
+    let t = owned_mut_raw(reg, tracer_tgid, tid)?;
+    if t.stop.is_none() || t.exited.is_some() {
+        return Err(Errno::ESRCH);
+    }
+    Ok(t)
+}
+
 pub fn setoptions(tracer_tgid: i32, tid: i32, opts: u64) -> Result<(), Errno> {
     if opts & !KNOWN_OPTIONS != 0 {
         return Err(Errno::EINVAL);
     }
     let mut reg = VTRACE.lock().unwrap();
-    owned_mut(&mut reg, tracer_tgid, tid)?.options = opts;
+    owned_mut_raw(&mut reg, tracer_tgid, tid)?.options = opts;
     Ok(())
 }
 
@@ -251,7 +266,7 @@ pub fn resume(
 ) -> Result<Arc<Notify>, Errno> {
     let notify = {
         let mut reg = VTRACE.lock().unwrap();
-        let t = owned_mut(&mut reg, tracer_tgid, tid)?;
+        let t = owned_mut_raw(&mut reg, tracer_tgid, tid)?;
         if t.stop.is_none() {
             return Err(Errno::ESRCH);
         }
@@ -268,7 +283,7 @@ pub fn resume(
 pub fn detach(tracer_tgid: i32, tid: i32, sig: i32) -> Result<(), Errno> {
     let notify = {
         let mut reg = VTRACE.lock().unwrap();
-        let t = owned_mut(&mut reg, tracer_tgid, tid)?;
+        let t = owned_mut_raw(&mut reg, tracer_tgid, tid)?;
         t.resume = Resume::Cont;
         t.resume_sig = sig;
         t.resumed = true;
@@ -282,12 +297,12 @@ pub fn detach(tracer_tgid: i32, tid: i32, sig: i32) -> Result<(), Errno> {
 
 pub fn event_msg(tracer_tgid: i32, tid: i32) -> Result<u64, Errno> {
     let mut reg = VTRACE.lock().unwrap();
-    Ok(owned_mut(&mut reg, tracer_tgid, tid)?.event_msg)
+    Ok(owned_mut_raw(&mut reg, tracer_tgid, tid)?.event_msg)
 }
 
 pub fn set_interrupt(tracer_tgid: i32, tid: i32) -> Result<(), Errno> {
     let mut reg = VTRACE.lock().unwrap();
-    let t = owned_mut(&mut reg, tracer_tgid, tid)?;
+    let t = owned_mut_raw(&mut reg, tracer_tgid, tid)?;
     if !t.seized {
         return Err(Errno::EIO);
     }
@@ -406,7 +421,7 @@ pub fn take_regs(tid: i32) -> Option<libc::user_regs_struct> {
 
 pub fn get_regs(tracer_tgid: i32, tid: i32) -> Result<libc::user_regs_struct, Errno> {
     let mut reg = VTRACE.lock().unwrap();
-    let t = owned_mut(&mut reg, tracer_tgid, tid)?;
+    let t = owned_stopped(&mut reg, tracer_tgid, tid)?;
     t.regs.ok_or(Errno::ESRCH)
 }
 
@@ -416,25 +431,25 @@ pub fn set_regs(
     regs: libc::user_regs_struct,
 ) -> Result<(), Errno> {
     let mut reg = VTRACE.lock().unwrap();
-    owned_mut(&mut reg, tracer_tgid, tid)?.regs = Some(regs);
+    owned_stopped(&mut reg, tracer_tgid, tid)?.regs = Some(regs);
     Ok(())
 }
 
 pub fn get_syscall_info(tracer_tgid: i32, tid: i32) -> Result<SyscallInfo, Errno> {
     let mut reg = VTRACE.lock().unwrap();
-    let t = owned_mut(&mut reg, tracer_tgid, tid)?;
+    let t = owned_stopped(&mut reg, tracer_tgid, tid)?;
     t.syscall_info.ok_or(Errno::ESRCH)
 }
 
 pub fn get_siginfo(tracer_tgid: i32, tid: i32) -> Result<[u8; 128], Errno> {
     let mut reg = VTRACE.lock().unwrap();
-    let t = owned_mut(&mut reg, tracer_tgid, tid)?;
+    let t = owned_stopped(&mut reg, tracer_tgid, tid)?;
     t.siginfo.ok_or(Errno::ESRCH)
 }
 
 pub fn set_siginfo(tracer_tgid: i32, tid: i32, info: [u8; 128]) -> Result<(), Errno> {
     let mut reg = VTRACE.lock().unwrap();
-    owned_mut(&mut reg, tracer_tgid, tid)?.siginfo = Some(info);
+    owned_stopped(&mut reg, tracer_tgid, tid)?.siginfo = Some(info);
     Ok(())
 }
 
