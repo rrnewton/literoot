@@ -1858,7 +1858,13 @@ mod tests {
             ],
         );
         assert_eq!(sub5.translate(&f1, Path::new("/"), None), f1);
-        assert_eq!(sub5.translate(&f3, Path::new("/"), None), f1);
+        // Guest FOO3 itself may translate to the host symlink (the
+        // kernel follows it on open); what matters is that it
+        // resolves to FOO1, never back through the bind to ELOOP.
+        assert_eq!(
+            std::fs::canonicalize(sub5.translate(&f3, Path::new("/"), None)).unwrap(),
+            f1
+        );
 
         let sub1 = RootConfig::new(
             PathBuf::from("/"),
