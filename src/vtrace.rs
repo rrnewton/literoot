@@ -75,7 +75,8 @@ pub struct VStop {
 /// Syscall-stop detail for PTRACE_GET_SYSCALL_INFO.
 #[derive(Clone, Copy, Debug)]
 pub struct SyscallInfo {
-    /// 0 = entry, 1 = exit (PTRACE_SYSCALL_INFO_*).
+    /// Kernel PTRACE_SYSCALL_INFO_* values: NONE=0,
+    /// ENTRY=1, EXIT=2 (uapi/linux/ptrace.h).
     pub op: u8,
     pub nr: i64,
     pub args: [u64; 6],
@@ -597,9 +598,11 @@ pub async fn park(
         t.stop = Some(stop);
         t.reported = false;
         t.regs = Some(regs);
-        if syscall_info.is_some() {
-            t.syscall_info = syscall_info;
-        }
+        // Kernel GET_SYSCALL_INFO reports NONE at
+        // non-syscall stops (exec, signal, fork, job): a
+        // park without syscall info clears any stale
+        // entry info instead of leaving it readable.
+        t.syscall_info = syscall_info;
         if siginfo.is_some() {
             t.siginfo = siginfo;
         }
@@ -700,7 +703,27 @@ pub fn set_regs(
 pub fn get_syscall_info(tracer_tgid: i32, tid: i32) -> Result<SyscallInfo, Errno> {
     let mut reg = VTRACE.lock().unwrap();
     let t = owned_stopped(&mut reg, tracer_tgid, tid)?;
-    t.syscall_info.ok_or(Errno::ESRCH)
+    // A stopped tracee without syscall info answers
+    // PTRACE_SYSCALL_INFO_NONE, as the kernel does
+    // (ptrace_get_syscall_info defaults op to NONE).
+    Ok(t.syscall_info.unwrap_or(SyscallInfo {
+        op: 0,
+        nr: 0,
+        args: [0; 6],
+        ret: 0,
+        is_error: false,
+    }))
+}
+
+/// Kernel actual_size for GET_SYSCALL_INFO by op:
+/// NONE writes the 24-byte header, ENTRY through
+/// entry.args (80), EXIT through exit.is_error (33).
+pub fn syscall_info_actual_size(op: u8) -> usize {
+    match op {
+        1 => 80,
+        2 => 33,
+        _ => 24,
+    }
 }
 
 pub fn get_siginfo(tracer_tgid: i32, tid: i32) -> Result<[u8; 128], Errno> {

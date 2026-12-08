@@ -2459,7 +2459,18 @@ impl Tool for RootfsTool {
         // SIGTRAP after execve (PTRACE_EVENT_EXEC when the
         // tracer asked for it), before the new image runs.
         if crate::vtrace::is_traced(guest.tid().as_raw()) {
-            let regs = guest.regs().await;
+            let mut regs = guest.regs().await;
+            // Kernel start_thread zeroes the return register
+            // (ax=0, process.c:153); strace reads it at the
+            // exec event to print the execve result.
+            #[cfg(target_arch = "x86_64")]
+            {
+                regs.rax = 0;
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                regs.regs[0] = 0;
+            }
             let event = if crate::vtrace::options_of(guest.tid().as_raw()) & crate::vtrace::O_TRACEEXEC != 0 {
                 crate::vtrace::EVENT_EXEC
             } else {
@@ -2760,7 +2771,7 @@ impl Tool for RootfsTool {
                 crate::vtrace::VStop { sig, event: 0, signal_stop: false },
                 regs,
                 Some(crate::vtrace::SyscallInfo {
-                    op: 0,
+                    op: 1,
                     nr: vt_nr as i64,
                     args: vt_args,
                     ret: 0,
@@ -2942,7 +2953,7 @@ impl Tool for RootfsTool {
                     crate::vtrace::VStop { sig, event: 0, signal_stop: false },
                     regs,
                     Some(crate::vtrace::SyscallInfo {
-                        op: 1,
+                        op: 2,
                         nr: vt_nr as i64,
                         args: vt_args,
                         ret,
@@ -4434,21 +4445,24 @@ impl RootfsTool {
                             buf[8..16].copy_from_slice(&regs.pc.to_ne_bytes());
                             buf[16..24].copy_from_slice(&regs.sp.to_ne_bytes());
                         }
-                        if info.op == 0 {
+                        if info.op == 1 {
                             buf[24..32].copy_from_slice(&(info.nr as u64).to_ne_bytes());
                             for (i, a) in info.args.iter().enumerate() {
                                 buf[32 + i * 8..40 + i * 8].copy_from_slice(&a.to_ne_bytes());
                             }
-                        } else {
+                        } else if info.op == 2 {
                             buf[24..32].copy_from_slice(&info.ret.to_ne_bytes());
                             buf[32] = info.is_error as u8;
                         }
-                        let n = size.min(buf.len());
+                        // Kernel writes min(actual_size, user
+                        // size) and returns actual_size.
+                        let actual = crate::vtrace::syscall_info_actual_size(info.op);
+                        let n = size.min(actual);
                         guest
                             .memory()
                             .write_exact(ptr.cast(), &buf[..n])
                             .map_err(Error::from)?;
-                        Ok(n as i64)
+                        Ok(actual as i64)
                     }
                     x if x == 0x4202 || x == 0x4203 => {
                         // GETSIGINFO/SETSIGINFO.
