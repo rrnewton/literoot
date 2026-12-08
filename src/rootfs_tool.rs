@@ -4440,6 +4440,16 @@ impl RootfsTool {
                 if swallow_self_stop {
                     note_guest_refusal(GuestKind::SelfStop);
                     Ok(0)
+                } else if k.sig() == libc::SIGKILL
+                    && k.pid() > 0
+                    && crate::vtrace::kill_tracee(k.pid())
+                {
+                    // Stopped tracee resumed to die; the death
+                    // proceeds through its signal path.
+                    Ok(0)
+                } else if k.sig() == libc::SIGCONT && k.pid() > 0 {
+                    crate::vtrace::jobstop_cont(k.pid());
+                    Ok(guest.inject(k).await?)
                 } else if k.sig() == libc::SIGSTOP {
                     // Reverie suppresses SIGSTOP delivery: a
                     // traced target's stop is synthesized here
@@ -4452,6 +4462,9 @@ impl RootfsTool {
                         } else {
                             crate::vtrace::set_pending_stop(target_tid);
                         }
+                        Ok(0)
+                    } else if target_tid == guest.tid().as_raw() {
+                        self.vtrace_park_jobstop(guest).await;
                         Ok(0)
                     } else {
                         Ok(guest.inject(k).await?)
@@ -5428,6 +5441,29 @@ impl RootfsTool {
             crate::vtrace::deliver_resume_signal(tid, out.sig);
             return;
         }
+    }
+
+    /// Park in a synthesized job-control stop (self-SIGSTOP
+    /// with no tracer yet). Wakes on SIGCONT, or converts to
+    /// a ptrace stop when a tracer attaches (SEIZE waits for
+    /// its INTERRUPT pending stop).
+    async fn vtrace_park_jobstop<T: Guest<Self>>(&self, guest: &mut T) {
+        let tid = guest.tid().as_raw();
+        crate::vtrace::jobstop_add(tid);
+        loop {
+            if crate::vtrace::jobstop_take_cont(tid) {
+                break;
+            }
+            if crate::vtrace::is_traced(tid) {
+                if crate::vtrace::take_pending_stop(tid) {
+                    self.vtrace_park_sigstop(guest).await;
+                    break;
+                }
+                // Seized but not interrupted: stay stopped.
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        crate::vtrace::jobstop_clear(tid);
     }
 
     /// wait4 for a virtual tracer: virtual reports first, then

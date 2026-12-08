@@ -15,7 +15,7 @@
 //! per-tracee `Notify` out of the registry, park on it, and
 //! re-lock to collect the resume decision.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use reverie::syscalls::Errno;
@@ -137,6 +137,54 @@ impl VTracee {
 }
 
 #[derive(Default)]
+/// Tasks in a synthesized job-control stop (self-SIGSTOP
+/// before any tracer attaches): Reverie suppresses SIGSTOP,
+/// so the stop is emulated by parking the task's Kill
+/// handler until SIGCONT or a tracer attaches.
+pub static JOBSTOP: Mutex<HashSet<i32>> = Mutex::new(HashSet::new());
+pub static JOBCONT: Mutex<HashSet<i32>> = Mutex::new(HashSet::new());
+
+pub fn jobstop_add(tid: i32) {
+    JOBSTOP.lock().unwrap().insert(tid);
+}
+
+pub fn jobstop_take_cont(tid: i32) -> bool {
+    JOBCONT.lock().unwrap().remove(&tid)
+}
+
+pub fn jobstop_cont(tid: i32) {
+    if JOBSTOP.lock().unwrap().contains(&tid) {
+        JOBCONT.lock().unwrap().insert(tid);
+    }
+}
+
+pub fn jobstop_clear(tid: i32) {
+    JOBSTOP.lock().unwrap().remove(&tid);
+    JOBCONT.lock().unwrap().remove(&tid);
+}
+
+/// SIGKILL to a stopped tracee: resume it with SIGKILL so
+/// the death proceeds (the kernel kills ptrace-stopped
+/// tasks immediately; a parked handler would otherwise
+/// wait for a resume that never comes). Returns true when
+/// the tracee was stopped and has been resumed to die.
+pub fn kill_tracee(tid: i32) -> bool {
+    let notify = {
+        let mut reg = VTRACE.lock().unwrap();
+        match reg.tracees.get_mut(&tid) {
+            Some(t) if t.stop.is_some() && t.exited.is_none() => {
+                t.resume = Resume::Cont;
+                t.resume_sig = libc::SIGKILL;
+                t.resumed = true;
+                t.notify.clone()
+            }
+            _ => return false,
+        }
+    };
+    notify.notify_waiters();
+    true
+}
+
 pub struct Registry {
     pub tracees: HashMap<i32, VTracee>,
     /// Every guest tid the Tool has seen (attach target check).
