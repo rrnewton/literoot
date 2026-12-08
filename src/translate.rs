@@ -1858,7 +1858,25 @@ mod tests {
             ],
         );
         assert_eq!(sub5.translate(&f1, Path::new("/"), None), f1);
-        assert_eq!(sub5.translate(&f3, Path::new("/"), None), f1);
+        // Guest FOO3 translates to the host symlink FOO3 exactly:
+        // literoot hands the bind-crossing final symlink to the
+        // kernel, which follows it. Proot instead open-canonicalizes
+        // FOO3 to host FOO1 (canon.c dereferences the final link;
+        // probe fix-diag-d1-sub5-catF3.out: translate(FOO3) ->
+        // FOO1). The spellings diverge; the behaviour is equivalent
+        // for open (same file), O_NOFOLLOW open (ELOOP both), and
+        // lstat/readlink (the link itself both). What must never
+        // happen is re-entering the bind into ELOOP: FOO3 resolves
+        // to FOO1.
+        assert_eq!(sub5.translate(&f3, Path::new("/"), None), f3);
+        assert_eq!(
+            std::fs::canonicalize(sub5.translate(&f3, Path::new("/"), None)).unwrap(),
+            f1
+        );
+        // The deref_final=false class (lstat/readlink): the final
+        // component is not followed, so FOO3 names itself, as in
+        // proot.
+        assert_eq!(sub5.canonical_guest(&f3, Path::new("/")), f3);
 
         let sub1 = RootConfig::new(
             PathBuf::from("/"),
