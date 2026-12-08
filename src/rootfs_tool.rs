@@ -2489,19 +2489,7 @@ impl Tool for RootfsTool {
                 guest.tid().as_raw(),
                 crate::vtrace::VStop { sig: libc::SIGTRAP, event, signal_stop: false },
                 regs,
-                // The exec stop completes the execve syscall:
-                // report EXIT info (ret 0) so a tracer
-                // finishing the syscall at this stop reads
-                // the result here (strace completes execve
-                // only at the next entry stop otherwise,
-                // reading the entry rax=-ENOSYS).
-                Some(crate::vtrace::SyscallInfo {
-                    op: 2,
-                    nr: reverie::syscalls::Sysno::execve as i64,
-                    args: [0; 6],
-                    ret: 0,
-                    is_error: false,
-                }),
+                None,
                 None,
                 old_vpid as u64,
             )
@@ -2513,6 +2501,53 @@ impl Tool for RootfsTool {
                 let _ = guest.set_regs(r).await;
             }
             crate::vtrace::deliver_resume_signal(guest.tid().as_raw(), out.sig);
+            // The exec event fires inside the execve
+            // syscall (flush_old_exec ptrace_event); the
+            // syscall-exit stop follows on return
+            // (syscall_exit_work -> ptrace_report_syscall_exit)
+            // when the tracer resumed with PTRACE_SYSCALL.
+            // Emit it: rax=0, EXIT info, eventmsg EXIT.
+            if out.mode == crate::vtrace::Resume::Syscall && out.sig == 0 {
+                let mut regs = guest.regs().await;
+                #[cfg(target_arch = "x86_64")]
+                {
+                    regs.rax = 0;
+                }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    regs.regs[0] = 0;
+                }
+                let sig = if crate::vtrace::options_of(guest.tid().as_raw())
+                    & crate::vtrace::O_TRACESYSGOOD
+                    != 0
+                {
+                    libc::SIGTRAP | 0x80
+                } else {
+                    libc::SIGTRAP
+                };
+                let out = crate::vtrace::park(
+                    guest.tid().as_raw(),
+                    crate::vtrace::VStop { sig, event: 0, signal_stop: false },
+                    regs,
+                    Some(crate::vtrace::SyscallInfo {
+                        op: 2,
+                        nr: reverie::syscalls::Sysno::execve as i64,
+                        args: [0; 6],
+                        ret: 0,
+                        is_error: false,
+                    }),
+                    None,
+                    2,
+                )
+                .await;
+                if let Some(mut r) = crate::vtrace::take_regs(guest.tid().as_raw()) {
+                    if out.mode == crate::vtrace::Resume::Step {
+                        crate::vtrace::set_step_flag(&mut r);
+                    }
+                    let _ = guest.set_regs(r).await;
+                }
+                crate::vtrace::deliver_resume_signal(guest.tid().as_raw(), out.sig);
+            }
         }
         let fake = self.fake_cred_ids(guest);
         let zero_hwcap = guest
