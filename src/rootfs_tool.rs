@@ -6942,7 +6942,9 @@ impl RootfsTool {
             return Some(tracer);
         }
         crate::vtrace::ppid_of(pid)?;
-        if crate::vtrace::jobstop_active(pid) {
+        let active = crate::vtrace::jobstop_active(pid);
+        crate::debug_log::line(pid, &format!("tracer_pid jobstop_active={}", active as i32));
+        if active {
             Some(0)
         } else {
             Some(std::process::id() as i32)

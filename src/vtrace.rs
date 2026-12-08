@@ -233,6 +233,7 @@ pub fn note_signal_send(target_tid: i32, sig: i32) {
     }
     if sig == libc::SIGSTOP && !is_traced(target_tid) {
         jobstop_pending_add(target_tid);
+        crate::debug_log::line(target_tid, "jobstop_pending mark");
     } else if sig == libc::SIGCONT || sig == libc::SIGKILL {
         jobstop_pending_clear(target_tid);
     }
