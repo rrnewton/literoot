@@ -297,11 +297,12 @@ pub struct ParkOutcome {
 pub async fn park(
     tid: i32,
     stop: VStop,
-    regs: libc::user_regs_struct,
+    mut regs: libc::user_regs_struct,
     syscall_info: Option<SyscallInfo>,
     siginfo: Option<[u8; 128]>,
     event_msg: u64,
 ) -> ParkOutcome {
+    clear_step_flag(&mut regs);
     let notify = {
         let mut reg = VTRACE.lock().unwrap();
         let Some(t) = reg.tracees.get_mut(&tid) else {
@@ -342,6 +343,32 @@ pub async fn park(
             }
         }
         notified.await;
+    }
+}
+
+/// Set the hardware single-step flag (x86 TF; aarch64
+/// PSTATE.SS). Reverie exposes no Tool single-step API, so a
+/// STEP resume arms the flag and the resulting SIGTRAP parks
+/// the tracee again after one instruction.
+pub fn set_step_flag(regs: &mut libc::user_regs_struct) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        regs.eflags |= 0x100;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        regs.pstate |= 1 << 21;
+    }
+}
+
+pub fn clear_step_flag(regs: &mut libc::user_regs_struct) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        regs.eflags &= !0x100;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        regs.pstate &= !(1 << 21);
     }
 }
 

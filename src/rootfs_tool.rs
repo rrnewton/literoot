@@ -2156,7 +2156,12 @@ impl Tool for RootfsTool {
                 0,
             )
             .await;
-            if let Some(r) = crate::vtrace::take_regs(guest.tid().as_raw()) {
+            if let Some(mut r) = crate::vtrace::take_regs(guest.tid().as_raw()) {
+                if crate::vtrace::resume_mode(guest.tid().as_raw())
+                    == Some(crate::vtrace::Resume::Step)
+                {
+                    crate::vtrace::set_step_flag(&mut r);
+                }
                 let _ = guest.set_regs(r).await;
             }
         }
@@ -2254,7 +2259,10 @@ impl Tool for RootfsTool {
                 0,
             )
             .await;
-            if let Some(r) = crate::vtrace::take_regs(tid) {
+            if let Some(mut r) = crate::vtrace::take_regs(tid) {
+                if out.mode == crate::vtrace::Resume::Step {
+                    crate::vtrace::set_step_flag(&mut r);
+                }
                 let _ = guest.set_regs(r).await;
             }
             if out.sig == 0 {
@@ -2287,7 +2295,10 @@ impl Tool for RootfsTool {
                 0,
             )
             .await;
-            if let Some(r) = crate::vtrace::take_regs(tid) {
+            if let Some(mut r) = crate::vtrace::take_regs(tid) {
+                if out.mode == crate::vtrace::Resume::Step {
+                    crate::vtrace::set_step_flag(&mut r);
+                }
                 let _ = guest.set_regs(r).await;
             }
             return Ok(if out.sig == 0 { None } else { Some(out.sig) });
@@ -2427,7 +2438,12 @@ impl Tool for RootfsTool {
                 0,
             )
             .await;
-            if let Some(r) = crate::vtrace::take_regs(guest.tid().as_raw()) {
+            if let Some(mut r) = crate::vtrace::take_regs(guest.tid().as_raw()) {
+                if crate::vtrace::resume_mode(guest.tid().as_raw())
+                    == Some(crate::vtrace::Resume::Step)
+                {
+                    crate::vtrace::set_step_flag(&mut r);
+                }
                 let _ = guest.set_regs(r).await;
             }
         }
@@ -2694,7 +2710,10 @@ impl Tool for RootfsTool {
                 0,
             )
             .await;
-            if let Some(r) = crate::vtrace::take_regs(vt_tid) {
+            if let Some(mut r) = crate::vtrace::take_regs(vt_tid) {
+                if out.mode == crate::vtrace::Resume::Step {
+                    crate::vtrace::set_step_flag(&mut r);
+                }
                 let _ = guest.set_regs(r).await;
             }
             // The exit stop belongs to this resume: a CONT
@@ -5158,7 +5177,10 @@ impl Tool for RootfsTool {
                     child_pid,
                 )
                 .await;
-                if let Some(r) = crate::vtrace::take_regs(vt_tid) {
+                if let Some(mut r) = crate::vtrace::take_regs(vt_tid) {
+                    if crate::vtrace::resume_mode(vt_tid) == Some(crate::vtrace::Resume::Step) {
+                        crate::vtrace::set_step_flag(&mut r);
+                    }
                     let _ = guest.set_regs(r).await;
                 }
             } else if vt_syscall_stop
@@ -5206,7 +5228,10 @@ impl Tool for RootfsTool {
                     0,
                 )
                 .await;
-                if let Some(r) = crate::vtrace::take_regs(vt_tid) {
+                if let Some(mut r) = crate::vtrace::take_regs(vt_tid) {
+                    if crate::vtrace::resume_mode(vt_tid) == Some(crate::vtrace::Resume::Step) {
+                        crate::vtrace::set_step_flag(&mut r);
+                    }
                     let _ = guest.set_regs(r).await;
                 }
             }
