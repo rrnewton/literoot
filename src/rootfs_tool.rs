@@ -5721,7 +5721,7 @@ impl RootfsTool {
                     let zero: libc::rusage = unsafe { std::mem::zeroed() };
                     guest.memory().write_value(ptr, &zero)?;
                 }
-                crate::vtrace::consume_report(rep.tid, rep.exited);
+                crate::vtrace::consume_report(rep.tid, rep.exited, rep.cld_code);
                 return Ok(rep.tid as i64);
             }
             // Real-child events: probe without blocking.
@@ -5777,7 +5777,7 @@ impl RootfsTool {
                 w.options() & libc::__WALL != 0,
             ) {
                 if w.options() & libc::WNOWAIT == 0 {
-                    crate::vtrace::consume_report(rep.tid, rep.exited);
+                    crate::vtrace::consume_report(rep.tid, rep.exited, rep.cld_code);
                 }
                 if let Some(ptr) = w.info() {
                     // siginfo_t wire layout (x86_64/aarch64):

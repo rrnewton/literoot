@@ -829,6 +829,9 @@ pub fn note_exit(tid: i32, raw_status: i32) {
         reg.known.remove(&tid);
         tracer_tgid
     };
+    JOBSTOP.lock().unwrap().remove(&tid);
+    JOBCONT.lock().unwrap().remove(&tid);
+    JOBCONT_REPORT.lock().unwrap().remove(&tid);
     if let Some(tracer_tgid) = tracer_tgid {
         let (code, status) = if raw_status & 0x7f == 0 {
             (libc::CLD_EXITED, (raw_status >> 8) & 0xff)
@@ -984,7 +987,7 @@ pub fn find_report(
 /// parked until resumed, marked reported so a repeated wait
 /// does not report the same stop twice (the kernel reports a
 /// stop once, then waits again only after resume).
-pub fn consume_report(tid: i32, exited: bool) {
+pub fn consume_report(tid: i32, exited: bool, cld_code: i32) {
     {
         let mut reg = VTRACE.lock().unwrap();
         if exited {
@@ -997,11 +1000,17 @@ pub fn consume_report(tid: i32, exited: bool) {
             return;
         }
     }
-    if let Some(reported) = JOBSTOP.lock().unwrap().get_mut(&tid) {
-        *reported = true;
+    // A stop report and a continued report for the same tid
+    // are distinct wait reports: consume only the kind that
+    // was delivered, or a stop consume would eat a pending
+    // continued report (and vice versa).
+    if cld_code == libc::CLD_CONTINUED {
+        JOBCONT_REPORT.lock().unwrap().remove(&tid);
         return;
     }
-    JOBCONT_REPORT.lock().unwrap().remove(&tid);
+    if let Some(reported) = JOBSTOP.lock().unwrap().get_mut(&tid) {
+        *reported = true;
+    }
 }
 
 /// A stopped tracee whose stop was already reported still
@@ -1168,7 +1177,7 @@ mod tests {
         assert_eq!(rep.cld_code, libc::CLD_STOPPED);
         // WNOWAIT peek: still reportable before consume.
         assert!(find_report(parent, -1, true, false, true).is_some());
-        consume_report(child, false);
+        consume_report(child, false, libc::CLD_STOPPED);
         assert!(find_report(parent, -1, true, false, true).is_none());
         jobstop_clear(child);
     }
@@ -1184,7 +1193,7 @@ mod tests {
         assert_eq!(rep.status, 0xffff);
         assert_eq!(rep.cld_code, libc::CLD_CONTINUED);
         assert!(find_report(parent, -1, false, true, true).is_some());
-        consume_report(child, false);
+        consume_report(child, false, libc::CLD_CONTINUED);
         assert!(find_report(parent, -1, false, true, true).is_none());
         jobstop_clear(child);
     }
