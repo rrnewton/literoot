@@ -10946,7 +10946,8 @@ mod tests {
         assert_eq!(super::last_exit_update(Some(0), 13 << 8), Some(13));
         assert_eq!(super::last_exit_update(Some(7), 9), Some(7));
         assert_eq!(super::last_exit_update(None, 11), None);
-        assert_eq!(super::last_exit_update(Some(3), 0x80), Some(3));
+        // SIGSEGV with core dump: 11 | 0x80.
+        assert_eq!(super::last_exit_update(Some(3), 139), Some(3));
     }
 
     use super::*;
