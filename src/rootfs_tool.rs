@@ -4445,40 +4445,44 @@ impl RootfsTool {
                 let swallow_self_stop = swallow_armed
                     && k.pid() == guest.pid().as_raw()
                     && k.sig() == libc::SIGSTOP;
-                if swallow_self_stop {
-                    note_guest_refusal(GuestKind::SelfStop);
-                    Ok(0)
-                } else if k.sig() == libc::SIGKILL
-                    && k.pid() > 0
-                    && crate::vtrace::kill_tracee(k.pid())
+                let target_tid = if k.pid() > 0 { k.pid() } else { guest.tid().as_raw() };
+                match self
+                    .vtrace_kill_signal(guest, target_tid, k.sig(), swallow_self_stop)
+                    .await
                 {
-                    // Stopped tracee resumed to die; the death
-                    // proceeds through its signal path.
-                    Ok(0)
-                } else if k.sig() == libc::SIGCONT && k.pid() > 0 {
-                    crate::vtrace::jobstop_cont(k.pid());
-                    Ok(guest.inject(k).await?)
-                } else if k.sig() == libc::SIGSTOP {
-                    // Reverie suppresses SIGSTOP delivery: a
-                    // traced target's stop is synthesized here
-                    // (self: park now; other: at its next
-                    // dispatch).
-                    let target_tid = if k.pid() > 0 { k.pid() } else { guest.tid().as_raw() };
-                    if crate::vtrace::is_traced(target_tid) {
-                        if target_tid == guest.tid().as_raw() {
-                            self.vtrace_park_sigstop(guest).await;
-                        } else {
-                            crate::vtrace::set_pending_stop(target_tid);
-                        }
-                        Ok(0)
-                    } else if target_tid == guest.tid().as_raw() {
-                        self.vtrace_park_jobstop(guest).await;
-                        Ok(0)
-                    } else {
-                        Ok(guest.inject(k).await?)
-                    }
-                } else {
-                    Ok(guest.inject(k).await?)
+                    Some(r) => Ok(r?),
+                    None => Ok(guest.inject(k).await?),
+                }
+            }
+            Syscall::Tgkill(tk) => {
+                // tgkill mirrors kill for the signals vtrace
+                // synthesizes (SIGSTOP/SIGCONT/SIGKILL): the
+                // host backend suppresses SIGSTOP delivery, so
+                // an injected tgkill(SIGSTOP) would never stop
+                // the target (measured: nested literoot's
+                // Reverie spawn, traceme_and_stop).
+                let swallow_self_stop = swallow_armed
+                    && tk.tgid() == guest.pid().as_raw()
+                    && tk.tid() == guest.tid().as_raw()
+                    && tk.sig() == libc::SIGSTOP;
+                match self
+                    .vtrace_kill_signal(guest, tk.tid(), tk.sig(), swallow_self_stop)
+                    .await
+                {
+                    Some(r) => Ok(r?),
+                    None => Ok(guest.inject(tk).await?),
+                }
+            }
+            Syscall::Tkill(tk) => {
+                let swallow_self_stop = swallow_armed
+                    && tk.tid() == guest.tid().as_raw()
+                    && tk.sig() == libc::SIGSTOP;
+                match self
+                    .vtrace_kill_signal(guest, tk.tid(), tk.sig(), swallow_self_stop)
+                    .await
+                {
+                    Some(r) => Ok(r?),
+                    None => Ok(guest.inject(tk).await?),
                 }
             }
             Syscall::Getdents64(gd) => {
@@ -5420,6 +5424,51 @@ impl RootfsTool {
             }
             other => Ok(guest.inject(other).await?),
         }
+    }
+
+    /// Synthesize the vtrace handling of kill/tgkill/tkill
+    /// for SIGSTOP, SIGCONT and SIGKILL targets. Returns
+    /// Some(result) when synthesized (or swallowed), None
+    /// when the caller should inject the original syscall.
+    async fn vtrace_kill_signal<T: Guest<Self>>(
+        &self,
+        guest: &mut T,
+        target_tid: i32,
+        sig: i32,
+        swallow_self_stop: bool,
+    ) -> Option<Result<i64, Error>> {
+        let self_tid = guest.tid().as_raw();
+        if swallow_self_stop {
+            note_guest_refusal(GuestKind::SelfStop);
+            return Some(Ok(0));
+        }
+        if sig == libc::SIGKILL && target_tid > 0 && crate::vtrace::kill_tracee(target_tid) {
+            // Stopped tracee resumed to die; the death
+            // proceeds through its signal path.
+            return Some(Ok(0));
+        }
+        if sig == libc::SIGCONT && target_tid > 0 {
+            crate::vtrace::jobstop_cont(target_tid);
+            return None;
+        }
+        if sig == libc::SIGSTOP {
+            // Reverie suppresses SIGSTOP delivery: a traced
+            // target's stop is synthesized here (self: park
+            // now; other: at its next dispatch).
+            if crate::vtrace::is_traced(target_tid) {
+                if target_tid == self_tid {
+                    self.vtrace_park_sigstop(guest).await;
+                } else {
+                    crate::vtrace::set_pending_stop(target_tid);
+                }
+                return Some(Ok(0));
+            }
+            if target_tid == self_tid {
+                self.vtrace_park_jobstop(guest).await;
+                return Some(Ok(0));
+            }
+        }
+        None
     }
 
     /// Park the calling tracee in a SIGSTOP stop (or
