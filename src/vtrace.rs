@@ -149,6 +149,11 @@ pub struct CldNotify {
     pub code: i32,
     pub status: i32,
     pub pid: i32,
+    /// The child's guest-visible real uid (kernel si_uid:
+    /// task_uid munged into the parent's namespace; under
+    /// fake-root identity translation that is the fake
+    /// real uid, not the host uid).
+    pub uid: u32,
 }
 
 /// A guest process's SIGCHLD disposition, for kernel
@@ -167,6 +172,8 @@ pub struct Registry {
     pub sigchld_action: HashMap<i32, SigchldAction>,
     /// Guest parent pid per tid (job-stop notifications).
     pub ppids: HashMap<i32, i32>,
+    /// Guest-visible real uid per tid (CLD si_uid).
+    pub uids: HashMap<i32, u32>,
     /// Exits observed before any tracee entry existed (a
     /// fork child can run and exit before its parent's fork
     /// handler registers it): tid -> raw wait status.
@@ -247,14 +254,28 @@ fn wake_all() {
 /// Siginfo bytes for a CLD notification (kernel siginfo
 /// _sigchld layout: signo@0 errno@4 code@8 pid@16 uid@20
 /// status@24; utime/stime zero).
-pub fn cld_siginfo(n: &CldNotify, uid: u32) -> [u8; 128] {
+pub fn cld_siginfo(n: &CldNotify) -> [u8; 128] {
     let mut buf = [0u8; 128];
     buf[0..4].copy_from_slice(&libc::SIGCHLD.to_ne_bytes());
     buf[8..12].copy_from_slice(&n.code.to_ne_bytes());
     buf[16..20].copy_from_slice(&n.pid.to_ne_bytes());
-    buf[20..24].copy_from_slice(&uid.to_ne_bytes());
+    buf[20..24].copy_from_slice(&n.uid.to_ne_bytes());
     buf[24..28].copy_from_slice(&n.status.to_ne_bytes());
     buf
+}
+
+pub fn note_uid(tid: i32, uid: u32) {
+    VTRACE.lock().unwrap().uids.insert(tid, uid);
+}
+
+pub fn uid_of(tid: i32) -> u32 {
+    VTRACE
+        .lock()
+        .unwrap()
+        .uids
+        .get(&tid)
+        .copied()
+        .unwrap_or_else(|| unsafe { libc::getuid() })
 }
 
 /// Kernel generation suppression: cldstop notifications
@@ -283,10 +304,15 @@ pub fn queue_cld(recipient_tgid: i32, code: i32, status: i32, pid: i32) {
         if cld_suppressed(action, code) {
             return;
         }
+        let uid = reg
+            .uids
+            .get(&pid)
+            .copied()
+            .unwrap_or_else(|| unsafe { libc::getuid() });
         reg.cld_queue
             .entry(recipient_tgid)
             .or_default()
-            .push_back(CldNotify { code, status, pid });
+            .push_back(CldNotify { code, status, pid, uid });
     }
     unsafe { libc::kill(recipient_tgid, libc::SIGCHLD) };
     wake_all();
@@ -1216,13 +1242,26 @@ mod tests {
 
     #[test]
     fn cld_siginfo_carries_trapped_fields() {
-        let n = CldNotify { code: libc::CLD_TRAPPED, status: 5, pid: 4242 };
-        let buf = cld_siginfo(&n, 1000);
+        let n = CldNotify { code: libc::CLD_TRAPPED, status: 5, pid: 4242, uid: 1000 };
+        let buf = cld_siginfo(&n);
         assert_eq!(i32::from_ne_bytes(buf[0..4].try_into().unwrap()), libc::SIGCHLD);
         assert_eq!(i32::from_ne_bytes(buf[8..12].try_into().unwrap()), libc::CLD_TRAPPED);
         assert_eq!(i32::from_ne_bytes(buf[16..20].try_into().unwrap()), 4242);
         assert_eq!(u32::from_ne_bytes(buf[20..24].try_into().unwrap()), 1000);
         assert_eq!(i32::from_ne_bytes(buf[24..28].try_into().unwrap()), 5);
+    }
+
+    #[test]
+    fn cld_uid_uses_guest_visible_uid() {
+        // Fake-root tracee: guest real uid 0 differs from
+        // the host uid; si_uid must carry the guest value.
+        let (parent, child) = (424_401, 424_402);
+        note_uid(child, 0);
+        queue_cld(parent, libc::CLD_TRAPPED, 5, child);
+        let n = take_cld(parent).unwrap();
+        assert_eq!(n.uid, 0);
+        let buf = cld_siginfo(&n);
+        assert_eq!(u32::from_ne_bytes(buf[20..24].try_into().unwrap()), 0);
     }
 
     #[test]
