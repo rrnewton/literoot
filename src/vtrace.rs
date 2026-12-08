@@ -514,6 +514,34 @@ pub fn set_siginfo(tracer_tgid: i32, tid: i32, info: [u8; 128]) -> Result<(), Er
 /// Record a task exit: every traced tid of the process gets
 /// the raw wait status; waiters wake. Untraced exits also wake
 /// waiters (a blocking wait may reap a real child).
+/// A new thread/process starting: if its parent is traced
+/// with a TRACE* fork option, the child starts stopped
+/// (kernel semantics). Registering here closes the race
+/// where the child dispatches before the parent's fork
+/// handler registers it. Returns true when the caller must
+/// park in the initial stop.
+pub fn note_thread_start(tid: i32, ppid: i32) -> bool {
+    let mut reg = VTRACE.lock().unwrap();
+    reg.known.insert(tid);
+    if reg.tracees.contains_key(&tid) {
+        return reg.tracees[&tid].stop.is_some();
+    }
+    let (tracer_tgid, tracer_tid, opts) = match reg.tracees.get(&ppid) {
+        Some(t) => (t.tracer_tgid, t.tracer_tid, t.options),
+        None => return false,
+    };
+    if opts & (O_TRACEFORK | O_TRACEVFORK | O_TRACECLONE) == 0 {
+        return false;
+    }
+    let mut child = VTracee::new(tracer_tgid, tracer_tid);
+    child.options = opts;
+    child.stop = Some(VStop { sig: libc::SIGSTOP, event: 0 });
+    reg.tracees.insert(tid, child);
+    drop(reg);
+    wake_all();
+    true
+}
+
 pub fn note_exit(tid: i32, raw_status: i32) {
     {
         let mut reg = VTRACE.lock().unwrap();
@@ -548,6 +576,11 @@ pub fn note_fork_child(parent_tid: i32, child_tid: i32, event: u32) -> Option<u3
     };
     if opts & want == 0 {
         return None;
+    }
+    if reg.tracees.contains_key(&child_tid) {
+        drop(reg);
+        wake_all();
+        return Some(event);
     }
     let mut child = VTracee::new(tracer_tgid, tracer_tid);
     child.options = opts;

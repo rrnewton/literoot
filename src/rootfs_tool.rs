@@ -2143,9 +2143,13 @@ impl Tool for RootfsTool {
         // Tool::new.
         self.note_process_for_kill_on_exit(guest);
         crate::vtrace::note_tid(guest.tid().as_raw());
-        // A fork/clone child auto-traced by note_fork_child
-        // starts stopped; park until its tracer resumes it.
-        if crate::vtrace::is_stopped(guest.tid().as_raw()) {
+        // A fork/clone child of a TRACE*-traced parent starts
+        // stopped; register that here so the child cannot
+        // run before its parent's fork handler registers it.
+        let ppid = guest.ppid().map(|p| p.as_raw()).unwrap_or(0);
+        if crate::vtrace::note_thread_start(guest.tid().as_raw(), ppid)
+            || crate::vtrace::is_stopped(guest.tid().as_raw())
+        {
             let regs = guest.regs().await;
             let out = crate::vtrace::park(
                 guest.tid().as_raw(),
