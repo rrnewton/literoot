@@ -11,6 +11,7 @@
 mod arch;
 #[cfg(feature = "tool")]
 mod dead_base;
+mod debug_log;
 #[cfg(feature = "tool")]
 mod exec_stage;
 #[cfg(feature = "tool")]
@@ -40,6 +41,8 @@ mod runtime_package;
 mod shared_record;
 #[cfg(feature = "tool")]
 mod tool;
+#[cfg(feature = "tool")]
+mod vtrace;
 // The in-guest preload: its compatibility stamp and its private cache.
 #[cfg(all(feature = "tool", any(feature = "in-guest", feature = "inguest-trap")))]
 mod preload_materialize;

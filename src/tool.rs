@@ -1554,9 +1554,10 @@ fn run_backend_with(
     {
         use reverie::BackendStatsSource as _;
         use std::os::unix::process::ExitStatusExt;
-        let code = status
-            .code()
-            .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8;
+        // Proot parity: exit status of the last guest
+        // process to exit normally (255 if none did), not
+        // the root's signal-mapped status.
+        let code = crate::rootfs_tool::proot_exit_code();
         let snapshot = stats_source.map(|source| source.backend_stats());
         let counts = snapshot.as_ref().map(crate::run_stats::ptrace_counts);
         Ok(stats.conclude(backend, code, snapshot.as_ref(), counts))

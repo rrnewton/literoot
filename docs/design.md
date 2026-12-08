@@ -75,9 +75,10 @@ Explicitly out of initial scope (named refusals, never silent no-ops):
   them. Fake-root (`-0`) is identity *spoofing* only (§4.4).
 
 Defaulting rule copied from proot: with no command, literoot execs the
-rootfs's `/bin/sh` (resolved through the translated root). Exit status is
-always the guest's exit status; literoot's own setup failures exit 125
-with a named message (proot convention).
+rootfs's `/bin/sh` (resolved through the translated root). Exit status follows
+proot's last-exit rule: the exit code of the last guest process to exit
+normally (signalled exits never set it; 255 if none did); literoot's own
+setup failures exit 125 with a named message (proot convention).
 
 ## 3. Mechanism
 
@@ -263,6 +264,23 @@ served from replicated state or post-processed. **M1 scope:**
 `/proc/self/maps` path scrubbing is best-effort (noted, oracle-listed
 as known-partial; proot itself is imperfect here — the oracle records
 proot's actual output, not an ideal).
+
+`/proc/<pid>/status` `TracerPid` is virtualized by a rule decided
+only by the target's own state, so every reader sees one value: the
+virtual tracer's thread id when the process is virtual-traced; 0
+for a forked guest that has not yet exec'd; else literoot's pid.
+Proot does not rewrite `TracerPid` and shows the substrate pid for
+every guest; the one difference is the fork-to-exec window, which
+shows 0 here (the native value, and the state a guest tracer's
+spawn bind requires before the child's `PTRACEME` lands). A
+forked child that reads its own `TracerPid` before exec (an
+anti-debug check in the child) therefore sees 0, as natively.
+Running guests see the substrate pid as under proot, so
+anti-debug `TracerPid` checks and `test-kill-tracer-pid` behave as
+under proot. Only the `TracerPid` line changes; content is a
+snapshot at open time. Known gaps: `O_PATH` opens and fd-reopen
+paths (`/proc/self/fd/N`), and reads on an fd opened before the
+process was traced, still see the host value.
 
 ### 4.6 `io_uring` path ops
 

@@ -69,7 +69,7 @@ reverie-liteinst = { git = "https://github.com/facebookexperimental/reverie", re
 reverie-inguest = { git = "https://github.com/facebookexperimental/reverie", rev = "39e90451329c4a0dfca7d5b00b2c6ee183c9c064", default-features = false, features = ["launcher", "coordinator-rpc"], optional = true }
 libc = { version = "0.2.186", optional = true }
 serde = { version = "1.0.219", features = ["derive"], optional = true }
-tokio = { version = "1.52.4", features = ["rt", "macros"], optional = true }
+tokio = { version = "1.52.4", features = ["rt", "macros", "sync", "time"], optional = true }
 serde_json = { version = "1.0.154", optional = true }
 sha2 = { version = "0.10.9", optional = true }
 

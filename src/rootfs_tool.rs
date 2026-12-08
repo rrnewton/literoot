@@ -776,6 +776,9 @@ pub(crate) struct ProcState {
     pub(crate) getcwd_scratch: Option<usize>,
     /// Guest path of the current program image (for
     /// /proc/self/exe de-translation; seeded from Config).
+    /// Guest pid before the in-flight execve (kernel
+    /// PTRACE_EVENT_EXEC eventmsg is the old vpid).
+    pub(crate) pre_exec_pid: i32,
     pub(crate) exe_guest: PathBuf,
     /// `exe_guest` is a HOST path: the file an execve reached through
     /// another process's directory link has no guest name.
@@ -1030,6 +1033,7 @@ impl Default for RootfsTool {
                 scratch_image: next_scratch_image(),
                 free_scratch: Vec::new(),
                 getcwd_scratch: None,
+                pre_exec_pid: 0,
                 exe_guest: PathBuf::new(),
                 exe_host: false,
                 fake: None,
@@ -1958,6 +1962,17 @@ impl Tool for RootfsTool {
         _global_state: &G,
         exit_status: ExitStatus,
     ) -> Result<(), Error> {
+        // Virtual-tracer death report (the tracer's wait sees
+        // this exit through the registry, not the kernel).
+        // Proot-parity exit status (event.c last_exit_status):
+        // every normally-exited guest process overwrites it;
+        // signalled exits never do.
+        note_last_exit(exit_status.into_raw());
+        crate::vtrace::note_exit(pid.as_raw(), exit_status.into_raw());
+        // Tracer death detaches its tracees (kernel
+        // exit_ptrace): parked tracees resume detached
+        // instead of hanging the session.
+        crate::vtrace::note_tracer_exit(pid.as_raw());
         // The exit summaries, where the side log is open here (the ptrace
         // backend): one receipt for this process's emission. A guest
         // process's reporter takes them into its exit drain instead.
@@ -1994,7 +2009,15 @@ impl Tool for RootfsTool {
         Ok(())
     }
 
-    fn subscriptions(_cfg: &LiterootConfig) -> Subscription {
+    fn subscriptions(cfg: &LiterootConfig) -> Subscription {
+        // Guest-ptrace syscall stops need every syscall of a
+        // traced task to stop; on the ptrace backend subscribe
+        // all syscalls (the default arm injects). The in-guest
+        // backend keeps the narrow list (guest ptrace is refused
+        // there).
+        if !cfg.refuse_guest_ptrace {
+            return Subscription::all_syscalls();
+        }
         let mut subs = Subscription::none();
         subs.syscalls([
             Sysno::openat,
@@ -2131,6 +2154,32 @@ impl Tool for RootfsTool {
         // children whose Tool construction path may not call
         // Tool::new.
         self.note_process_for_kill_on_exit(guest);
+        crate::vtrace::note_tid(guest.tid().as_raw());
+        // A fork/clone child of a TRACE*-traced parent starts
+        // stopped; register that here so the child cannot
+        // run before its parent's fork handler registers it.
+        let ppid = guest.ppid().map(|p| p.as_raw()).unwrap_or(0);
+        if crate::vtrace::note_thread_start(guest.tid().as_raw(), ppid)
+            || crate::vtrace::is_stopped(guest.tid().as_raw())
+        {
+            let regs = guest.regs().await;
+            let out = crate::vtrace::park(
+                guest.tid().as_raw(),
+                crate::vtrace::VStop { sig: libc::SIGSTOP, event: 0, signal_stop: false },
+                regs,
+                None,
+                None,
+                0,
+            )
+            .await;
+            if let Some(mut r) = crate::vtrace::take_regs(guest.tid().as_raw()) {
+                if out.mode == crate::vtrace::Resume::Step {
+                    crate::vtrace::set_step_flag(&mut r);
+                }
+                let _ = guest.set_regs(r).await;
+            }
+            crate::vtrace::deliver_resume_signal(guest.tid().as_raw(), out.sig);
+        }
         // In-guest, a fork child re-placed its own copies of the
         // shared memfds in `new` (preload/src/runtime_memfds.rs).
         // Reverie builds every process's Tool with `new`, so this
@@ -2174,8 +2223,14 @@ impl Tool for RootfsTool {
         tid: reverie::Tid,
         _global_state: &G,
         thread_state: RootfsThreadState,
-        _exit_status: ExitStatus,
+        exit_status: ExitStatus,
     ) -> Result<(), Error> {
+        // A traced non-main thread's death is a virtual-tracer
+        // report too (clone-traced threads).
+        if crate::vtrace::is_traced(tid.as_raw()) {
+            crate::vtrace::note_exit(tid.as_raw(), exit_status.into_raw());
+        }
+        crate::vtrace::note_tracer_thread_exit(tid.as_raw());
         let mut st = self.state.lock().unwrap();
         // An exited thread's admitted probes can no longer inject (S.3).
         st.admission.release_thread(tid.as_raw());
@@ -2195,6 +2250,100 @@ impl Tool for RootfsTool {
         // A tracer memfd held for a restarted cmdline open of it is done.
         release_held_tracer_fd(tid.as_raw());
         Ok(())
+    }
+
+    async fn handle_signal_event<T: Guest<Self>>(
+        &self,
+        guest: &mut T,
+        signal: reverie::Signal,
+    ) -> Result<Option<reverie::Signal>, reverie::syscalls::Errno> {
+        let tid = guest.tid().as_raw();
+        if signal as i32 == libc::SIGCHLD && !crate::vtrace::is_traced(tid) {
+            self.apply_cld_siginfo(guest);
+            return Ok(Some(signal));
+        }
+        if crate::vtrace::is_traced(tid) {
+            let raw = signal as i32;
+            if raw == libc::SIGKILL {
+                return Ok(Some(signal));
+            }
+            let regs = guest.regs().await;
+            let mut info = [0u8; 128];
+            info[0..4].copy_from_slice(&raw.to_ne_bytes());
+            let stop = if raw == libc::SIGSTOP && crate::vtrace::take_interrupt(tid) {
+                crate::vtrace::VStop { sig: libc::SIGTRAP, event: crate::vtrace::EVENT_STOP, signal_stop: false }
+            } else {
+                crate::vtrace::VStop { sig: raw, event: 0, signal_stop: true }
+            };
+            let out = crate::vtrace::park(
+                tid,
+                stop,
+                regs,
+                None,
+                Some(info),
+                0,
+            )
+            .await;
+            if let Some(mut r) = crate::vtrace::take_regs(tid) {
+                if out.mode == crate::vtrace::Resume::Step {
+                    crate::vtrace::set_step_flag(&mut r);
+                }
+                let _ = guest.set_regs(r).await;
+            }
+            if out.sig == 0 {
+                return Ok(None);
+            }
+            if out.sig == libc::SIGCHLD {
+                self.apply_cld_siginfo(guest);
+            }
+            if out.sig == raw {
+                return Ok(Some(signal));
+            }
+            return Ok(reverie::Signal::try_from(out.sig).ok());
+        }
+        Ok(Some(signal))
+    }
+
+    async fn handle_raw_signal_event<T: Guest<Self>>(
+        &self,
+        guest: &mut T,
+        signal: i32,
+    ) -> Result<Option<i32>, reverie::syscalls::Errno> {
+        let tid = guest.tid().as_raw();
+        if signal == libc::SIGCHLD && !crate::vtrace::is_traced(tid) {
+            self.apply_cld_siginfo(guest);
+            return Ok(Some(signal));
+        }
+        if crate::vtrace::is_traced(tid) && signal != libc::SIGKILL {
+            let regs = guest.regs().await;
+            let mut info = [0u8; 128];
+            info[0..4].copy_from_slice(&signal.to_ne_bytes());
+            let stop = if signal == libc::SIGSTOP && crate::vtrace::take_interrupt(tid) {
+                crate::vtrace::VStop { sig: libc::SIGTRAP, event: crate::vtrace::EVENT_STOP, signal_stop: false }
+            } else {
+                crate::vtrace::VStop { sig: signal, event: 0, signal_stop: true }
+            };
+            let out = crate::vtrace::park(
+                tid,
+                stop,
+                regs,
+                None,
+                Some(info),
+                0,
+            )
+            .await;
+            if let Some(mut r) = crate::vtrace::take_regs(tid) {
+                if out.mode == crate::vtrace::Resume::Step {
+                    crate::vtrace::set_step_flag(&mut r);
+                }
+                let _ = guest.set_regs(r).await;
+            }
+            if out.sig == libc::SIGCHLD {
+                self.apply_cld_siginfo(guest);
+            }
+            return Ok(if out.sig == 0 { None } else { Some(out.sig) });
+        }
+        Ok(Some(signal))
     }
 
     async fn handle_post_exec<T: Guest<Self>>(
@@ -2310,6 +2459,96 @@ impl Tool for RootfsTool {
         // handle_post_exec runs at the first trapped syscall
         // with live stack frames below the pointer, so
         // in-guest kompat auxv adjustment is not implemented.
+        crate::vtrace::note_exec(guest.pid().as_raw());
+        // Guest-ptrace exec stop: a traced task stops with
+        // SIGTRAP after execve (PTRACE_EVENT_EXEC when the
+        // tracer asked for it), before the new image runs.
+        if crate::vtrace::is_traced(guest.tid().as_raw()) {
+            let mut regs = guest.regs().await;
+            // Kernel start_thread zeroes the return register
+            // (ax=0, process.c:153); strace reads it at the
+            // exec event to print the execve result.
+            #[cfg(target_arch = "x86_64")]
+            {
+                regs.rax = 0;
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                regs.regs[0] = 0;
+            }
+            let event = if crate::vtrace::options_of(guest.tid().as_raw()) & crate::vtrace::O_TRACEEXEC != 0 {
+                crate::vtrace::EVENT_EXEC
+            } else {
+                0
+            };
+            let old_vpid = {
+                let st = self.state.lock().unwrap();
+                if st.pre_exec_pid != 0 { st.pre_exec_pid } else { guest.pid().as_raw() }
+            };
+            let out = crate::vtrace::park(
+                guest.tid().as_raw(),
+                crate::vtrace::VStop { sig: libc::SIGTRAP, event, signal_stop: false },
+                regs,
+                None,
+                None,
+                old_vpid as u64,
+            )
+            .await;
+            if let Some(mut r) = crate::vtrace::take_regs(guest.tid().as_raw()) {
+                if out.mode == crate::vtrace::Resume::Step {
+                    crate::vtrace::set_step_flag(&mut r);
+                }
+                let _ = guest.set_regs(r).await;
+            }
+            crate::vtrace::deliver_resume_signal(guest.tid().as_raw(), out.sig);
+            // The exec event fires inside the execve
+            // syscall (flush_old_exec ptrace_event); the
+            // syscall-exit stop follows on return
+            // (syscall_exit_work -> ptrace_report_syscall_exit)
+            // when the tracer resumed with PTRACE_SYSCALL.
+            // Emit it: rax=0, EXIT info, eventmsg EXIT.
+            if out.mode == crate::vtrace::Resume::Syscall && out.sig == 0 {
+                let mut regs = guest.regs().await;
+                #[cfg(target_arch = "x86_64")]
+                {
+                    regs.rax = 0;
+                }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    regs.regs[0] = 0;
+                }
+                let sig = if crate::vtrace::options_of(guest.tid().as_raw())
+                    & crate::vtrace::O_TRACESYSGOOD
+                    != 0
+                {
+                    libc::SIGTRAP | 0x80
+                } else {
+                    libc::SIGTRAP
+                };
+                let out = crate::vtrace::park(
+                    guest.tid().as_raw(),
+                    crate::vtrace::VStop { sig, event: 0, signal_stop: false },
+                    regs,
+                    Some(crate::vtrace::SyscallInfo {
+                        op: 2,
+                        nr: reverie::syscalls::Sysno::execve as i64,
+                        args: [0; 6],
+                        ret: 0,
+                        is_error: false,
+                    }),
+                    None,
+                    2,
+                )
+                .await;
+                if let Some(mut r) = crate::vtrace::take_regs(guest.tid().as_raw()) {
+                    if out.mode == crate::vtrace::Resume::Step {
+                        crate::vtrace::set_step_flag(&mut r);
+                    }
+                    let _ = guest.set_regs(r).await;
+                }
+                crate::vtrace::deliver_resume_signal(guest.tid().as_raw(), out.sig);
+            }
+        }
         let fake = self.fake_cred_ids(guest);
         let zero_hwcap = guest
             .config()
@@ -2516,6 +2755,20 @@ impl Tool for RootfsTool {
         if std::env::var_os("LITEROOT_DEBUG").is_some() {
             eprintln!("literoot-tool: syscall {:?}", syscall.number());
         }
+        crate::debug_log::line(
+            guest.tid().as_raw(),
+            &format!("syscall {:?}", syscall.number()),
+        );
+        // Track the guest-visible real uid for CLD si_uid
+        // (fake real uid under identity translation).
+        crate::vtrace::note_uid(
+            guest.tid().as_raw(),
+            if self.fake_cred_ids(guest).is_some() {
+                self.fake_state(guest)[0]
+            } else {
+                unsafe { libc::getuid() }
+            },
+        );
         // Seed pid->exe for /proc/<pid>/exe of the initial
         // program (its own Tool may never call exe_guest).
         {
@@ -2536,12 +2789,285 @@ impl Tool for RootfsTool {
             }
         }
         // aarch64 has no fork/vfork syscalls; only clone/clone3.
-        let fork_like = match syscall.number() {
+        let mut fork_like = match syscall.number() {
             #[cfg(target_arch = "x86_64")]
             reverie::syscalls::Sysno::fork | reverie::syscalls::Sysno::vfork => true,
             reverie::syscalls::Sysno::clone | reverie::syscalls::Sysno::clone3 => true,
             _ => false,
         };
+        // Guest-ptrace syscall-entry stop: park before any
+        // literoot processing so the tracer sees the raw syscall.
+        let vt_tid = guest.tid().as_raw();
+        let (mut vt_nr, mut vt_args) = {
+            let (_, a) = syscall.into_parts();
+            (syscall.number(), [a.arg0 as u64, a.arg1 as u64, a.arg2 as u64, a.arg3 as u64, a.arg4 as u64, a.arg5 as u64])
+        };
+        let mut syscall = syscall;
+        // A tracer that sets orig_rax=-1 at the entry stop
+        // skips the syscall; rax is its return value.
+        let mut vt_skip: Option<i64> = None;
+        // A SIGSTOP owed to this tracee (ATTACH, INTERRUPT,
+        // or another task's kill): park before dispatch.
+        // Reverie suppresses SIGSTOP delivery, so vtrace
+        // synthesizes the stop here.
+        if crate::vtrace::is_traced(vt_tid) && crate::vtrace::take_pending_stop(vt_tid) {
+            self.vtrace_park_sigstop(guest).await;
+        }
+        let mut vt_syscall_stop = crate::vtrace::is_traced(vt_tid)
+            && crate::vtrace::resume_mode(vt_tid) == Some(crate::vtrace::Resume::Syscall);
+        if vt_syscall_stop {
+            let regs = guest.regs().await;
+            let sig = if crate::vtrace::options_of(vt_tid) & crate::vtrace::O_TRACESYSGOOD != 0 {
+                libc::SIGTRAP | 0x80
+            } else {
+                libc::SIGTRAP
+            };
+            let out = crate::vtrace::park(
+                vt_tid,
+                crate::vtrace::VStop { sig, event: 0, signal_stop: false },
+                regs,
+                Some(crate::vtrace::SyscallInfo {
+                    op: 1,
+                    nr: vt_nr as i64,
+                    args: vt_args,
+                    ret: 0,
+                    is_error: false,
+                }),
+                None,
+                1,
+            )
+            .await;
+            if let Some(mut r) = crate::vtrace::take_regs(vt_tid) {
+                if out.mode == crate::vtrace::Resume::Step {
+                    crate::vtrace::set_step_flag(&mut r);
+                }
+                let _ = guest.set_regs(r).await;
+                // Honor a tracer rewrite of the syscall at the
+                // entry stop (proot-as-guest-tracer rewrites
+                // numbers and path arguments this way): rebuild
+                // the dispatched syscall from the resumed regs
+                // when the number or any argument changed.
+                #[cfg(target_arch = "x86_64")]
+                let (nr_reg, arg_regs, ret_reg) = (
+                    r.orig_rax,
+                    [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9],
+                    r.rax,
+                );
+                #[cfg(target_arch = "aarch64")]
+                let (nr_reg, arg_regs, ret_reg) = (
+                    r.regs[8],
+                    [r.regs[0], r.regs[1], r.regs[2], r.regs[3], r.regs[4], r.regs[5]],
+                    r.regs[0],
+                );
+                if nr_reg == u64::MAX {
+                    vt_skip = Some(ret_reg as i64);
+                } else if nr_reg != vt_nr as u64 || arg_regs != vt_args {
+                    if let Some(nr) = reverie::syscalls::Sysno::new(nr_reg as usize) {
+                        vt_nr = nr;
+                        vt_args = arg_regs;
+                        syscall = reverie::syscalls::Syscall::from_raw(
+                            nr,
+                            reverie::syscalls::SyscallArgs::new(
+                                arg_regs[0] as usize,
+                                arg_regs[1] as usize,
+                                arg_regs[2] as usize,
+                                arg_regs[3] as usize,
+                                arg_regs[4] as usize,
+                                arg_regs[5] as usize,
+                            ),
+                        );
+                    }
+                }
+            }
+            // The exit stop belongs to this resume: a CONT
+            // resume at the entry stop cancels it.
+            vt_syscall_stop = out.mode == crate::vtrace::Resume::Syscall;
+            crate::vtrace::deliver_resume_signal(vt_tid, out.sig);
+        }
+        fork_like = match vt_nr {
+            #[cfg(target_arch = "x86_64")]
+            reverie::syscalls::Sysno::fork | reverie::syscalls::Sysno::vfork => true,
+            reverie::syscalls::Sysno::clone | reverie::syscalls::Sysno::clone3 => true,
+            _ => false,
+        };
+        let result = match vt_skip {
+            Some(ret) => Ok(ret),
+            None => self.dispatch_syscall_inner(guest, syscall, swallow_armed).await,
+        };
+        // Record every fork child (spawner thread + newborn
+        // mark) whether or not the parent is virtual-traced:
+        // a guest tracer's spawn bind reads the child's
+        // TracerPid in this window.
+        if fork_like && vt_skip.is_none() {
+            if let Ok(child) = result {
+                if child > 0 {
+                    crate::vtrace::note_spawner(child as i32, vt_tid);
+                    crate::vtrace::note_newborn_child(child as i32, guest.pid().as_raw());
+                }
+            }
+        }
+        // Guest-ptrace fork/clone event stop, or syscall-exit stop.
+        if crate::vtrace::is_traced(vt_tid) {
+            let mut fork_event = None;
+            if fork_like && vt_skip.is_none() {
+                if let Ok(child) = result {
+                    if child > 0 {
+                        // The kernel's clone-event rule: VFORK
+                        // for CLONE_VFORK, FORK when the exit
+                        // signal is SIGCHLD (glibc fork), else
+                        // CLONE.
+                        let event = match vt_nr {
+                            #[cfg(target_arch = "x86_64")]
+                            reverie::syscalls::Sysno::fork => crate::vtrace::EVENT_FORK,
+                            #[cfg(target_arch = "x86_64")]
+                            reverie::syscalls::Sysno::vfork => crate::vtrace::EVENT_VFORK,
+                            reverie::syscalls::Sysno::clone => {
+                                let flags = vt_args[0];
+                                if flags & libc::CLONE_VFORK as u64 != 0 {
+                                    crate::vtrace::EVENT_VFORK
+                                } else if flags & 0xff == libc::SIGCHLD as u64 {
+                                    crate::vtrace::EVENT_FORK
+                                } else {
+                                    crate::vtrace::EVENT_CLONE
+                                }
+                            }
+                            reverie::syscalls::Sysno::clone3 => {
+                                // clone_args: flags@0, exit_signal@32.
+                                let mut raw = [0u8; 40];
+                                let read_ok = reverie::syscalls::AddrMut::from_ptr(
+                                    vt_args[0] as *mut u8,
+                                )
+                                .map(|ptr| guest.memory().read_exact(ptr, &mut raw).is_ok())
+                                .unwrap_or(false);
+                                let (flags, exit_signal) = if read_ok {
+                                    (
+                                        u64::from_ne_bytes(raw[0..8].try_into().unwrap()),
+                                        u64::from_ne_bytes(raw[32..40].try_into().unwrap()),
+                                    )
+                                } else {
+                                    (0, 0)
+                                };
+                                if flags & libc::CLONE_VFORK as u64 != 0 {
+                                    crate::vtrace::EVENT_VFORK
+                                } else if exit_signal == libc::SIGCHLD as u64 {
+                                    crate::vtrace::EVENT_FORK
+                                } else {
+                                    crate::vtrace::EVENT_CLONE
+                                }
+                            }
+                            _ => crate::vtrace::EVENT_CLONE,
+                        };
+                        fork_event = crate::vtrace::note_fork_child(vt_tid, child as i32, event)
+                            .map(|e| (e, child as u64));
+                    }
+                }
+            }
+            if let Some((event, child_pid)) = fork_event {
+                let regs = guest.regs().await;
+                let out = crate::vtrace::park(
+                    vt_tid,
+                    crate::vtrace::VStop { sig: libc::SIGTRAP, event, signal_stop: false },
+                    regs,
+                    None,
+                    None,
+                    child_pid,
+                )
+                .await;
+                if let Some(mut r) = crate::vtrace::take_regs(vt_tid) {
+                    if out.mode == crate::vtrace::Resume::Step {
+                        crate::vtrace::set_step_flag(&mut r);
+                    }
+                    let _ = guest.set_regs(r).await;
+                }
+                crate::vtrace::deliver_resume_signal(vt_tid, out.sig);
+            } else if vt_syscall_stop
+                && !matches!(
+                    vt_nr,
+                    reverie::syscalls::Sysno::exit | reverie::syscalls::Sysno::exit_group
+                )
+                // A successful execve has no syscall-exit stop:
+                // the post-exec SIGTRAP replaces it.
+                && !(matches!(
+                    vt_nr,
+                    reverie::syscalls::Sysno::execve | reverie::syscalls::Sysno::execveat
+                ) && result.is_ok())
+            {
+                let (ret, is_error) = match &result {
+                    Ok(v) => (*v, false),
+                    Err(e) => (-(match e {
+                        Error::Errno(en) => en.into_raw() as i64,
+                        _ => libc::EIO as i64,
+                    }), true),
+                };
+                // The exit-stop register snapshot must carry
+                // the syscall result (GETREGS at an exit stop
+                // reads rax/x0).
+                let mut regs = guest.regs().await;
+                #[cfg(target_arch = "x86_64")]
+                {
+                    regs.rax = ret as u64;
+                }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    regs.regs[0] = ret as u64;
+                }
+                let sig = if crate::vtrace::options_of(vt_tid) & crate::vtrace::O_TRACESYSGOOD != 0 {
+                    libc::SIGTRAP | 0x80
+                } else {
+                    libc::SIGTRAP
+                };
+                let out = crate::vtrace::park(
+                    vt_tid,
+                    crate::vtrace::VStop { sig, event: 0, signal_stop: false },
+                    regs,
+                    Some(crate::vtrace::SyscallInfo {
+                        op: 2,
+                        nr: vt_nr as i64,
+                        args: vt_args,
+                        ret,
+                        is_error,
+                    }),
+                    None,
+                    2,
+                )
+                .await;
+                if let Some(mut r) = crate::vtrace::take_regs(vt_tid) {
+                    if out.mode == crate::vtrace::Resume::Step {
+                        crate::vtrace::set_step_flag(&mut r);
+                    }
+                    let _ = guest.set_regs(r).await;
+                }
+                crate::vtrace::deliver_resume_signal(vt_tid, out.sig);
+            }
+        }
+        if fork_like && guest.config().kill_on_exit {
+            if let Ok(child) = result {
+                if child > 0 {
+                    // Parent side of a successful fork: register
+                    // the child before it can fork again (hop
+                    // chains register every link).
+                    register_fork_child(child as i32);
+                }
+            }
+        }
+        result
+    }
+
+}
+impl RootfsTool {
+    /// First-touch --kill-on-exit registration backstop: record
+    /// this process in the pid registry the launcher kills from
+    /// at root exit (ptrace), if creation-time registration did
+    /// not already happen on this backend.
+    /// The syscall dispatch proper (gates + match). Split from
+    /// handle_syscall_event so the guest-ptrace exit/fork
+    /// stops wrap every return path of every arm.
+    async fn dispatch_syscall_inner<T: Guest<Self>>(
+        &self,
+        guest: &mut T,
+        syscall: Syscall,
+        swallow_armed: bool,
+    ) -> Result<i64, Error> {
         if let Some(answer) = self.seccomp_install(guest, syscall).await {
             return answer;
         }
@@ -2551,7 +3077,7 @@ impl Tool for RootfsTool {
         if let Some(answer) = self.dead_base_gate(guest, syscall).await {
             return answer;
         }
-        let result = match syscall {
+        match syscall {
             Syscall::Openat(openat) => {
                 // O_CREAT opens can create components (kind
                 // changes); plain opens cannot — gate the bump
@@ -2593,6 +3119,18 @@ impl Tool for RootfsTool {
                         }
                     }
                     SelfLink::Walk => {}
+                }
+                if let Some(fd) = self
+                    .try_open_status(
+                        guest,
+                        openat.dirfd(),
+                        &guest_path,
+                        CmdlineOpen::Openat(openat),
+                        openat.flags().bits() as u64,
+                    )
+                    .await?
+                {
+                    return Ok(fd);
                 }
                 // O_NOFOLLOW opens the final symlink itself (O_PATH) or
                 // fails ELOOP, and O_CREAT|O_EXCL fails EEXIST at it, so the
@@ -2699,6 +3237,18 @@ impl Tool for RootfsTool {
                         }
                     }
                     SelfLink::Walk => {}
+                }
+                if let Some(fd) = self
+                    .try_open_status(
+                        guest,
+                        libc::AT_FDCWD,
+                        &guest_path,
+                        CmdlineOpen::Open(open),
+                        open.flags().bits() as u64,
+                    )
+                    .await?
+                {
+                    return Ok(fd);
                 }
                 let host = if !follow {
                     self.translate_for(guest, libc::AT_FDCWD, &guest_path)?
@@ -3654,6 +4204,20 @@ impl Tool for RootfsTool {
                     Ok(SelfLink::Walk) => {}
                     Err(errno) => return self.openat2_arguments_first(guest, oa, errno.into()).await,
                 }
+                if !probe_first || self.openat2_guarded_probe(guest, oa).await? {
+                    if let Some(fd) = self
+                        .try_open_status(
+                            guest,
+                            oa.dirfd(),
+                            &guest_path,
+                            CmdlineOpen::Openat2(oa, how),
+                            how.flags,
+                        )
+                        .await?
+                    {
+                        return Ok(fd);
+                    }
+                }
                 let host = if !follow {
                     self.translate_for(guest, oa.dirfd(), &guest_path)
                 } else {
@@ -3727,43 +4291,368 @@ impl Tool for RootfsTool {
                 Err(reverie::syscalls::Errno::EOPNOTSUPP.into())
             }
             Syscall::Ptrace(pt) => {
-                // Guest ptrace scope: on in-guest backends it
-                // is refused by name (EPERM). Forwarding it
-                // there livelocks: the child's every syscall
-                // raises seccomp SIGSYS for the trap runtime,
-                // and a guest tracer that continues it
-                // suppressing that SIGSYS makes the child
-                // re-trap forever while the parent spins in
-                // wait (measured: test-ptrace-setoptions
-                // hangs >60 s, both guest processes running,
-                // launcher idle in epoll). Real guest-ptrace
-                // support needs Reverie trap/ptrace
-                // coexistence design; until then fail fast
-                // instead of hanging.
-                // On the ptrace backend (refuse_guest_ptrace
-                // false) guest ptrace passes through to the
-                // kernel, which does NOT refuse it wholesale:
-                // TRACEME and targets inside literoot's traced
-                // tree get EPERM from the occupied tracer
-                // slot, but operations on outside pids
-                // (SEIZE/INTERRUPT/PEEKUSER/DETACH) are
-                // kernel-served, as at base.
-                if guest.config().refuse_guest_ptrace {
-                    use reverie::syscalls::SyscallInfo as _;
-                    // The dispatch setter request, matched as the whole
-                    // request word (C5.7), takes the dispatch line.
-                    if crate::dead_base::is_ptrace_dispatch_setter(syscall.into_parts().1.arg0 as u64) {
-                        note_guest_refusal(GuestKind::SyscallUserDispatch);
-                    } else {
-                        note_guest_refusal(GuestKind::Ptrace);
-                    }
-                    if pt.request() == libc::PTRACE_TRACEME as u32 {
-                        guest.thread_state_mut().swallow_self_stop = true;
-                    }
-                    Err(reverie::syscalls::Errno::EPERM.into())
-                } else {
-                    Ok(guest.inject(pt).await?)
+                crate::debug_log::line(
+                    guest.tid().as_raw(),
+                    &format!("ptrace req={} target={}", pt.request(), pt.pid()),
+                );
+                use reverie::syscalls::Errno;
+                // Guest ptrace on the ptrace backend is served by
+                // the virtual tracer registry (vtrace): the kernel
+                // tracer slot is Reverie's, so forwarding would
+                // EPERM. Targets outside the guest tree keep the
+                // pass-through kernel path.
+                let (_, raw_args) = syscall.into_parts();
+                let req = pt.request() as u64;
+                let target = pt.pid();
+                let data = pt.data();
+                let addr_raw = raw_args.arg2;
+                let self_tid = guest.tid().as_raw();
+                let self_tgid = guest.pid().as_raw();
+                if crate::dead_base::is_ptrace_dispatch_setter(raw_args.arg0 as u64) {
+                    return Ok(guest.inject(syscall).await?);
                 }
+                match req {
+                    x if x == libc::PTRACE_TRACEME as u64 => {
+                        crate::vtrace::traceme(self_tid, self_tgid, guest.ppid().map(|p| p.as_raw()).unwrap_or(1))?;
+                        Ok(0)
+                    }
+                    x if x == libc::PTRACE_ATTACH as u64 || x == 0x4206 => {
+                        // 0x4206 = PTRACE_SEIZE.
+                        if !crate::vtrace::is_known(target) {
+                            return Ok(guest.inject(syscall).await?);
+                        }
+                        let seize = x == 0x4206;
+                        let needs_stop = crate::vtrace::attach(
+                            self_tid,
+                            self_tgid,
+                            target,
+                            seize,
+                            raw_args.arg3 as u64,
+                        )?;
+                        if needs_stop {
+                            crate::vtrace::set_pending_stop(target);
+                        }
+                        Ok(0)
+                    }
+                    x if x == libc::PTRACE_CONT as u64
+                        || x == libc::PTRACE_SYSCALL as u64
+                        || x == 31
+                        || x == libc::PTRACE_SINGLESTEP as u64
+                        || x == libc::PTRACE_KILL as u64 =>
+                    {
+                        // 31 = PTRACE_SYSEMU.
+                        let mode = if x == libc::PTRACE_SYSCALL as u64 || x == 31 {
+                            crate::vtrace::Resume::Syscall
+                        } else if x == libc::PTRACE_SINGLESTEP as u64 {
+                            crate::vtrace::Resume::Step
+                        } else {
+                            crate::vtrace::Resume::Cont
+                        };
+                        let sig = if x == libc::PTRACE_KILL as u64 {
+                            libc::SIGKILL
+                        } else {
+                            raw_args.arg3 as i32
+                        };
+                        if !(0..=64).contains(&sig) {
+                            return Err(Errno::EIO.into());
+                        }
+                        crate::vtrace::resume(self_tgid, target, mode, sig)?;
+                        Ok(0)
+                    }
+                    x if x == libc::PTRACE_DETACH as u64 => {
+                        let sig = raw_args.arg3 as i32;
+                        if !(0..=64).contains(&sig) {
+                            return Err(Errno::EIO.into());
+                        }
+                        if crate::vtrace::is_traced(target) {
+                            crate::vtrace::detach(self_tgid, target, sig)?;
+                            Ok(0)
+                        } else {
+                            Ok(guest.inject(syscall).await?)
+                        }
+                    }
+                    x if x == 0x4200 => {
+                        // PTRACE_SETOPTIONS (options in data).
+                        crate::vtrace::setoptions(self_tgid, target, raw_args.arg3 as u64)?;
+                        Ok(0)
+                    }
+                    x if x == 0x4201 => {
+                        // PTRACE_GETEVENTMSG.
+                        let msg = crate::vtrace::event_msg(self_tgid, target)?;
+                        match data {
+                            Some(ptr) => {
+                                guest.memory().write_value(ptr.cast(), &msg).map_err(Error::from)?;
+                                Ok(0)
+                            }
+                            None => Err(Errno::EFAULT.into()),
+                        }
+                    }
+                    x if x == libc::PTRACE_PEEKDATA as u64 || x == libc::PTRACE_PEEKTEXT as u64 => {
+                        if !crate::vtrace::is_stopped(target) {
+                            return Err(Errno::ESRCH.into());
+                        }
+                        let mut word = [0u8; 8];
+                        let n = crate::vtrace::vm_read(target, addr_raw as u64, &mut word)?;
+                        if n < 8 {
+                            return Err(Errno::EIO.into());
+                        }
+                        Ok(i64::from_ne_bytes(word))
+                    }
+                    x if x == libc::PTRACE_POKEDATA as u64 || x == libc::PTRACE_POKETEXT as u64 => {
+                        if !crate::vtrace::is_stopped(target) {
+                            return Err(Errno::ESRCH.into());
+                        }
+                        let word = (raw_args.arg3 as u64).to_ne_bytes();
+                        let n = crate::vtrace::vm_write_text(target, addr_raw as u64, &word)?;
+                        if n < 8 {
+                            return Err(Errno::EIO.into());
+                        }
+                        Ok(0)
+                    }
+                    x if x == libc::PTRACE_GETREGS as u64 => {
+                        let regs = crate::vtrace::get_regs(self_tgid, target)?;
+                        match data {
+                            Some(ptr) => {
+                                guest.memory().write_value(ptr.cast(), &regs).map_err(Error::from)?;
+                                Ok(0)
+                            }
+                            None => Err(Errno::EFAULT.into()),
+                        }
+                    }
+                    x if x == libc::PTRACE_SETREGS as u64 => {
+                        match data {
+                            Some(ptr) => {
+                                let regs: libc::user_regs_struct =
+                                    guest.memory().read_value(ptr.cast()).map_err(Error::from)?;
+                                crate::vtrace::set_regs(self_tgid, target, regs)?;
+                                Ok(0)
+                            }
+                            None => Err(Errno::EFAULT.into()),
+                        }
+                    }
+                    x if x == 0x4204 || x == 0x4205 => {
+                        // GETREGSET/SETREGSET: addr = NT type, data = iovec*.
+                        if addr_raw != 1 {
+                            // NT_X86_XSTATE / NT_FPREGSET et al:
+                            // pass the host regset through (the
+                            // host kernel applies ptrace_regset
+                            // truncation and iov_len write-back).
+                            let iov_ptr = data.ok_or(reverie::syscalls::Errno::EFAULT)?;
+                            let iov: libc::iovec = guest.memory().read_value(iov_ptr.cast()).map_err(Error::from)?;
+                            let cap = (iov.iov_len as usize).min(16384);
+                            let mut buf = vec![0u8; cap];
+                            if x == 0x4205 && cap > 0 {
+                                let src = reverie::syscalls::AddrMut::from_ptr(
+                                    iov.iov_base as *mut u8,
+                                )
+                                .ok_or(reverie::syscalls::Errno::EFAULT)?;
+                                guest.memory().read_exact(src, &mut buf).map_err(Error::from)?;
+                            }
+                            let host_len = crate::vtrace::host_regset(
+                                target,
+                                x == 0x4204,
+                                addr_raw as u32,
+                                &mut buf,
+                            )?;
+                            if x == 0x4204 && host_len > 0 {
+                                let dst = reverie::syscalls::AddrMut::from_ptr(
+                                    iov.iov_base as *mut u8,
+                                )
+                                .ok_or(reverie::syscalls::Errno::EFAULT)?;
+                                guest.memory().write_exact(dst, &buf[..host_len.min(cap)]).map_err(Error::from)?;
+                            }
+                            let new_iov = libc::iovec { iov_base: iov.iov_base, iov_len: host_len };
+                            guest.memory().write_value(iov_ptr.cast(), &new_iov).map_err(Error::from)?;
+                            return Ok(0);
+                        }
+                        crate::debug_log::line(
+                            guest.tid().as_raw(),
+                            &format!("getregset nt={} target={}", addr_raw, target),
+                        );
+                        let iov_ptr = data.ok_or(reverie::syscalls::Errno::EFAULT)?;
+                        let iov: libc::iovec = guest.memory().read_value(iov_ptr.cast()).map_err(Error::from)?;
+                        let regs_len = std::mem::size_of::<libc::user_regs_struct>();
+                        let n = (iov.iov_len as usize).min(regs_len);
+                        if x == 0x4204 {
+                            let regs = crate::vtrace::get_regs(self_tgid, target)?;
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(
+                                    &regs as *const libc::user_regs_struct as *const u8,
+                                    regs_len,
+                                )
+                            };
+                            let dst = reverie::syscalls::AddrMut::from_ptr(
+                                iov.iov_base as *mut u8,
+                            )
+                            .ok_or(reverie::syscalls::Errno::EFAULT)?;
+                            guest.memory().write_exact(dst, &bytes[..n]).map_err(Error::from)?;
+                            let new_iov = libc::iovec { iov_base: iov.iov_base, iov_len: n };
+                            guest.memory().write_value(iov_ptr.cast(), &new_iov).map_err(Error::from)?;
+                        } else {
+                            if n < regs_len {
+                                return Err(Errno::EIO.into());
+                            }
+                            let src = reverie::syscalls::AddrMut::from_ptr(
+                                iov.iov_base as *mut libc::user_regs_struct,
+                            )
+                            .ok_or(reverie::syscalls::Errno::EFAULT)?;
+                            let regs: libc::user_regs_struct =
+                                guest.memory().read_value(src).map_err(Error::from)?;
+                            crate::vtrace::set_regs(self_tgid, target, regs)?;
+                        }
+                        Ok(0)
+                    }
+                    x if x == 0x420e => {
+                        // PTRACE_GET_SYSCALL_INFO.
+                        let info = crate::vtrace::get_syscall_info(self_tgid, target)?;
+                        crate::debug_log::line(
+                            guest.tid().as_raw(),
+                            &format!("get_syscall_info op={} ret={}", info.op, info.ret),
+                        );
+                        let size = addr_raw;
+                        let ptr = data.ok_or(reverie::syscalls::Errno::EFAULT)?;
+                        let mut buf = [0u8; 88];
+                        buf[0] = info.op;
+                        buf[4..8].copy_from_slice(&0xC000_003Eu32.to_ne_bytes());
+                        let regs = crate::vtrace::get_regs(self_tgid, target)?;
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            buf[8..16].copy_from_slice(&regs.rip.to_ne_bytes());
+                            buf[16..24].copy_from_slice(&regs.rsp.to_ne_bytes());
+                        }
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            buf[8..16].copy_from_slice(&regs.pc.to_ne_bytes());
+                            buf[16..24].copy_from_slice(&regs.sp.to_ne_bytes());
+                        }
+                        if info.op == 1 {
+                            buf[24..32].copy_from_slice(&(info.nr as u64).to_ne_bytes());
+                            for (i, a) in info.args.iter().enumerate() {
+                                buf[32 + i * 8..40 + i * 8].copy_from_slice(&a.to_ne_bytes());
+                            }
+                        } else if info.op == 2 {
+                            buf[24..32].copy_from_slice(&info.ret.to_ne_bytes());
+                            buf[32] = info.is_error as u8;
+                        }
+                        // Kernel writes min(actual_size, user
+                        // size) and returns actual_size.
+                        let actual = crate::vtrace::syscall_info_actual_size(info.op);
+                        let n = size.min(actual);
+                        guest
+                            .memory()
+                            .write_exact(ptr.cast(), &buf[..n])
+                            .map_err(Error::from)?;
+                        Ok(actual as i64)
+                    }
+                    x if x == 0x4202 || x == 0x4203 => {
+                        // GETSIGINFO/SETSIGINFO.
+                        let ptr = data.ok_or(reverie::syscalls::Errno::EFAULT)?;
+                        if x == 0x4202 {
+                            let info = crate::vtrace::get_siginfo(self_tgid, target)?;
+                            guest
+                                .memory()
+                                .write_exact(ptr.cast(), &info)
+                                .map_err(Error::from)?;
+                        } else {
+                            let info: [u8; 128] = guest
+                                .memory()
+                                .read_value(ptr.cast())
+                                .map_err(Error::from)?;
+                            crate::vtrace::set_siginfo(self_tgid, target, info)?;
+                        }
+                        Ok(0)
+                    }
+                    x if x == libc::PTRACE_PEEKUSER as u64 => {
+                        let regs = crate::vtrace::get_regs(self_tgid, target)?;
+                        let off = addr_raw;
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(
+                                &regs as *const libc::user_regs_struct as *const u8,
+                                std::mem::size_of::<libc::user_regs_struct>(),
+                            )
+                        };
+                        if off + 8 <= bytes.len() {
+                            let mut w = [0u8; 8];
+                            w.copy_from_slice(&bytes[off..off + 8]);
+                            Ok(i64::from_ne_bytes(w))
+                        } else if (848..912).contains(&off) {
+                            Ok(0)
+                        } else {
+                            Err(Errno::EIO.into())
+                        }
+                    }
+                    x if x == libc::PTRACE_POKEUSER as u64 => {
+                        let mut regs = crate::vtrace::get_regs(self_tgid, target)?;
+                        let off = addr_raw;
+                        let word = (raw_args.arg3 as u64).to_ne_bytes();
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                &mut regs as *mut libc::user_regs_struct as *mut u8,
+                                std::mem::size_of::<libc::user_regs_struct>(),
+                            )
+                        };
+                        if off + 8 <= bytes.len() {
+                            bytes[off..off + 8].copy_from_slice(&word);
+                            crate::vtrace::set_regs(self_tgid, target, regs)?;
+                            Ok(0)
+                        } else {
+                            Err(Errno::EIO.into())
+                        }
+                    }
+                    x if x == 0x4207 => {
+                        // PTRACE_INTERRUPT.
+                        crate::vtrace::set_interrupt(self_tgid, target)?;
+                        crate::vtrace::set_pending_stop(target);
+                        Ok(0)
+                    }
+                    _ => {
+                        if crate::vtrace::is_traced(target) || crate::vtrace::is_known(target) {
+                            Err(Errno::EIO.into())
+                        } else {
+                            Ok(guest.inject(syscall).await?)
+                        }
+                    }
+                }
+            }
+            Syscall::RtSigaction(sa) => {
+                // Track the SIGCHLD disposition for kernel
+                // SIGCHLD generation suppression
+                // (SA_NOCLDSTOP / SIG_IGN). Kernel sigaction
+                // layout: handler u64 @0, flags u64 @8.
+                if sa.signum() == libc::SIGCHLD {
+                    if let Some(act) = sa.action() {
+                        let mut raw = [0u8; 16];
+                        // SAFETY: act is the guest's sigaction
+                        // pointer from its own syscall argument;
+                        // as_ptr only forms the address value,
+                        // and the read goes through checked
+                        // guest-memory read_exact, which faults
+                        // as EFAULT on unmapped pages.
+                        let read_ok = reverie::syscalls::AddrMut::from_ptr(
+                            unsafe { act.as_ptr() } as *mut u8,
+                        )
+                        .map(|ptr| guest.memory().read_exact(ptr, &mut raw).is_ok())
+                        .unwrap_or(false);
+                        if read_ok {
+                            let handler =
+                                u64::from_ne_bytes(raw[0..8].try_into().unwrap());
+                            let flags =
+                                u64::from_ne_bytes(raw[8..16].try_into().unwrap());
+                            crate::vtrace::note_sigchld_action(
+                                guest.pid().as_raw(),
+                                handler == 1, // SIG_IGN
+                                flags & libc::SA_NOCLDSTOP as u64 != 0,
+                            );
+                        }
+                    }
+                }
+                Ok(guest.inject(sa).await?)
+            }
+            Syscall::Wait4(w) => {
+                self.vtrace_wait4(guest, w).await
+            }
+            Syscall::Waitid(w) => {
+                self.vtrace_waitid(guest, w).await
             }
             Syscall::Kill(k) => {
                 // Companion to the TRACEME refusal above:
@@ -3784,11 +4673,44 @@ impl Tool for RootfsTool {
                 let swallow_self_stop = swallow_armed
                     && k.pid() == guest.pid().as_raw()
                     && k.sig() == libc::SIGSTOP;
-                if swallow_self_stop {
-                    note_guest_refusal(GuestKind::SelfStop);
-                    Ok(0)
-                } else {
-                    Ok(guest.inject(k).await?)
+                let target_tid = if k.pid() > 0 { k.pid() } else { guest.tid().as_raw() };
+                match self
+                    .vtrace_kill_signal(guest, target_tid, k.sig(), swallow_self_stop)
+                    .await
+                {
+                    Some(r) => Ok(r?),
+                    None => Ok(guest.inject(k).await?),
+                }
+            }
+            Syscall::Tgkill(tk) => {
+                // tgkill mirrors kill for the signals vtrace
+                // synthesizes (SIGSTOP/SIGCONT/SIGKILL): the
+                // host backend suppresses SIGSTOP delivery, so
+                // an injected tgkill(SIGSTOP) would never stop
+                // the target (measured: nested literoot's
+                // Reverie spawn, traceme_and_stop).
+                let swallow_self_stop = swallow_armed
+                    && tk.tgid() == guest.pid().as_raw()
+                    && tk.tid() == guest.tid().as_raw()
+                    && tk.sig() == libc::SIGSTOP;
+                match self
+                    .vtrace_kill_signal(guest, tk.tid(), tk.sig(), swallow_self_stop)
+                    .await
+                {
+                    Some(r) => Ok(r?),
+                    None => Ok(guest.inject(tk).await?),
+                }
+            }
+            Syscall::Tkill(tk) => {
+                let swallow_self_stop = swallow_armed
+                    && tk.tid() == guest.tid().as_raw()
+                    && tk.sig() == libc::SIGSTOP;
+                match self
+                    .vtrace_kill_signal(guest, tk.tid(), tk.sig(), swallow_self_stop)
+                    .await
+                {
+                    Some(r) => Ok(r?),
+                    None => Ok(guest.inject(tk).await?),
                 }
             }
             Syscall::Getdents64(gd) => {
@@ -4162,6 +5084,7 @@ impl Tool for RootfsTool {
                 Ok(ret)
             }
             Syscall::Execve(execve) => {
+                self.state.lock().unwrap().pre_exec_pid = guest.pid().as_raw();
                 // Initial launcher execve: its path is already a
                 // host path inside the rootfs (the launcher execs
                 // the translated program/interp) — pass through.
@@ -4729,26 +5652,322 @@ impl Tool for RootfsTool {
                 Ok(ret)
             }
             other => Ok(guest.inject(other).await?),
-        };
-        if fork_like && guest.config().kill_on_exit {
-            if let Ok(child) = result {
-                if child > 0 {
-                    // Parent side of a successful fork: register
-                    // the child before it can fork again (hop
-                    // chains register every link).
-                    register_fork_child(child as i32);
+        }
+    }
+
+    /// Synthesize the vtrace handling of kill/tgkill/tkill
+    /// for SIGSTOP, SIGCONT and SIGKILL targets. Returns
+    /// Some(result) when synthesized (or swallowed), None
+    /// when the caller should inject the original syscall.
+    async fn vtrace_kill_signal<T: Guest<Self>>(
+        &self,
+        guest: &mut T,
+        target_tid: i32,
+        sig: i32,
+        swallow_self_stop: bool,
+    ) -> Option<Result<i64, Error>> {
+        let self_tid = guest.tid().as_raw();
+        use crate::vtrace::KillAction;
+        match crate::vtrace::kill_signal_action(
+            target_tid,
+            self_tid,
+            sig,
+            crate::vtrace::is_traced(target_tid),
+            swallow_self_stop,
+        ) {
+            KillAction::Swallow => {
+                note_guest_refusal(GuestKind::SelfStop);
+                Some(Ok(0))
+            }
+            KillAction::KillTracee => {
+                if crate::vtrace::kill_tracee(target_tid) {
+                    // Stopped tracee resumed to die; the
+                    // death proceeds through its signal path.
+                    Some(Ok(0))
+                } else {
+                    None
                 }
             }
+            KillAction::ContInject => {
+                crate::vtrace::jobstop_cont(target_tid);
+                None
+            }
+            KillAction::ParkSigstop => {
+                self.vtrace_park_sigstop(guest).await;
+                Some(Ok(0))
+            }
+            KillAction::PendingStop => {
+                crate::vtrace::set_pending_stop(target_tid);
+                Some(Ok(0))
+            }
+            KillAction::ParkJobstop => {
+                self.vtrace_park_jobstop(guest).await;
+                Some(Ok(0))
+            }
+            KillAction::Inject => None,
         }
-        result
     }
-}
 
-impl RootfsTool {
-    /// First-touch --kill-on-exit registration backstop: record
-    /// this process in the pid registry the launcher kills from
-    /// at root exit (ptrace), if creation-time registration did
-    /// not already happen on this backend.
+    /// If a CLD notification is queued for this guest
+    /// process, replace the SIGCHLD being delivered with
+    /// its kernel siginfo (CLD_TRAPPED/STOPPED/EXITED/...).
+    /// Host kill() alone would carry SI_USER.
+    fn apply_cld_siginfo<T: Guest<Self>>(&self, guest: &mut T) {
+        if let Some(n) = crate::vtrace::take_cld(guest.pid().as_raw()) {
+            let info = crate::vtrace::cld_siginfo(&n);
+            let _ = guest.set_signal_info(info);
+        }
+    }
+
+    /// Park the calling tracee in a SIGSTOP stop (or
+    /// PTRACE_EVENT_STOP for a pending INTERRUPT), looping
+    /// while the tracer resumes it with SIGSTOP.
+    async fn vtrace_park_sigstop<T: Guest<Self>>(&self, guest: &mut T) {
+        let tid = guest.tid().as_raw();
+        loop {
+            let stop = if crate::vtrace::take_interrupt(tid) {
+                crate::vtrace::VStop { sig: libc::SIGTRAP, event: crate::vtrace::EVENT_STOP, signal_stop: false }
+            } else {
+                crate::vtrace::VStop { sig: libc::SIGSTOP, event: 0, signal_stop: true }
+            };
+            let regs = guest.regs().await;
+            let mut info = [0u8; 128];
+            info[0..4].copy_from_slice(&libc::SIGSTOP.to_ne_bytes());
+            let out = crate::vtrace::park(tid, stop, regs, None, Some(info), 0).await;
+            if let Some(mut r) = crate::vtrace::take_regs(tid) {
+                if out.mode == crate::vtrace::Resume::Step {
+                    crate::vtrace::set_step_flag(&mut r);
+                }
+                let _ = guest.set_regs(r).await;
+            }
+            if out.sig == libc::SIGSTOP {
+                continue;
+            }
+            crate::vtrace::deliver_resume_signal(tid, out.sig);
+            return;
+        }
+    }
+
+    /// Park in a synthesized job-control stop (self-SIGSTOP
+    /// with no tracer yet). Wakes on SIGCONT, or converts to
+    /// a ptrace stop when a tracer attaches (SEIZE waits for
+    /// its INTERRUPT pending stop).
+    async fn vtrace_park_jobstop<T: Guest<Self>>(&self, guest: &mut T) {
+        let tid = guest.tid().as_raw();
+        crate::vtrace::jobstop_add(tid);
+        // Group stop completion notifies the real parent
+        // (CLD_STOPPED, si_status = the stop signal).
+        if let Some(ppid) = guest.ppid().map(|p| p.as_raw()) {
+            crate::vtrace::queue_cld(ppid, libc::CLD_STOPPED, libc::SIGSTOP, tid);
+        }
+        loop {
+            if crate::vtrace::jobstop_take_cont(tid) {
+                break;
+            }
+            if crate::vtrace::is_traced(tid) {
+                if crate::vtrace::take_pending_stop(tid) {
+                    self.vtrace_park_sigstop(guest).await;
+                    break;
+                }
+                // Seized but not interrupted: stay stopped.
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        crate::vtrace::jobstop_clear(tid);
+    }
+
+    /// Kernel probe options for wait4: the caller's
+    /// options plus WNOHANG. WUNTRACED is preserved so
+    /// job-control stops of real children report; virtual
+    /// ptrace stops never reach this probe (host ptrace
+    /// stops go to the host tracer, not the real parent).
+    fn probe_options(
+        opts: reverie::syscalls::WaitPidFlag,
+    ) -> reverie::syscalls::WaitPidFlag {
+        opts | reverie::syscalls::WaitPidFlag::WNOHANG
+    }
+
+    /// wait4 for a virtual tracer: virtual reports first, then
+    /// a WNOHANG kernel probe for real-child events, polling
+    /// while the guest asked to block. Guests with no virtual
+    /// tracees inject unchanged.
+    async fn vtrace_wait4<T: Guest<Self>>(
+        &self,
+        guest: &mut T,
+        w: reverie::syscalls::Wait4,
+    ) -> Result<i64, Error> {
+        let opts = w.options();
+        loop {
+            // wait4: exits and ptrace stops report
+            // unconditionally; WUNTRACED gates job stops.
+            if let Some(rep) = crate::vtrace::find_report(
+                guest.pid().as_raw(),
+                w.pid(),
+                true,
+                true,
+                opts.contains(reverie::syscalls::WaitPidFlag::WUNTRACED),
+                opts.contains(reverie::syscalls::WaitPidFlag::WCONTINUED),
+                opts.bits() & libc::__WALL != 0,
+            ) {
+                if let Some(ptr) = w.wstatus() {
+                    guest.memory().write_value(ptr, &rep.status)?;
+                }
+                if let Some(ptr) = w.rusage() {
+                    let zero: libc::rusage = unsafe { std::mem::zeroed() };
+                    guest.memory().write_value(ptr, &zero)?;
+                }
+                crate::vtrace::consume_report(rep.tid, rep.exited, rep.cld_code);
+                return Ok(rep.tid as i64);
+            }
+            // Real-child events: probe without blocking.
+            // WUNTRACED stays: it gates job-control stops of
+            // real children (virtual ptrace stops report
+            // above regardless of it, as the kernel does).
+            let probe = w.with_options(Self::probe_options(opts));
+            // A non-child tracee (ATTACH) makes the kernel
+            // probe answer ECHILD; that is "no real event",
+            // not the tracer's answer.
+            let r = match guest.inject(probe).await {
+                Ok(r) => r,
+                Err(reverie::syscalls::Errno::ECHILD) => {
+                    // No real children: ECHILD stands unless a
+                    // virtual tracee may still report.
+                    if crate::vtrace::has_tracees(guest.pid().as_raw()) {
+                        0
+                    } else {
+                        return Err(reverie::syscalls::Errno::ECHILD.into());
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if r > 0 {
+                return Ok(r);
+            }
+            if opts.contains(reverie::syscalls::WaitPidFlag::WNOHANG) {
+                return Ok(0);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    /// waitid twin of vtrace_wait4 (siginfo filled for virtual
+    /// reports: si_pid, si_signo=SIGCHLD, si_code/status).
+    async fn vtrace_waitid<T: Guest<Self>>(
+        &self,
+        guest: &mut T,
+        w: reverie::syscalls::Waitid,
+    ) -> Result<i64, Error> {
+        let spec = Self::waitid_spec(w.which(), w.pid(), guest.tid().as_raw());
+        loop {
+            // waitid: exits only with WEXITED, stops only
+            // with WSTOPPED, continued only WCONTINUED.
+            if let Some(rep) = crate::vtrace::find_report(
+                guest.pid().as_raw(),
+                spec,
+                w.options() & libc::WEXITED != 0,
+                w.options() & libc::WSTOPPED != 0,
+                w.options() & libc::WSTOPPED != 0,
+                w.options() & libc::WCONTINUED != 0,
+                w.options() & libc::__WALL != 0,
+            ) {
+                if w.options() & libc::WNOWAIT == 0 {
+                    crate::vtrace::consume_report(rep.tid, rep.exited, rep.cld_code);
+                }
+                if let Some(ptr) = w.info() {
+                    // siginfo_t wire layout (x86_64/aarch64):
+                    // signo@0 errno@4 code@8, _sigchld pid@16
+                    // uid@20 status@24. Raw bytes; the libc
+                    // accessors are getters only.
+                    let st = rep.status;
+                    let (code, status) = (rep.cld_code, rep.cld_status);
+                    let mut buf = [0u8; 128];
+                    buf[0..4].copy_from_slice(&libc::SIGCHLD.to_ne_bytes());
+                    buf[8..12].copy_from_slice(&code.to_ne_bytes());
+                    buf[16..20].copy_from_slice(&rep.tid.to_ne_bytes());
+                    buf[20..24].copy_from_slice(
+                        &unsafe { libc::getuid() }.to_ne_bytes(),
+                    );
+                    buf[24..28].copy_from_slice(&status.to_ne_bytes());
+                    guest.memory().write_exact(ptr.cast(), &buf)?;
+                }
+                if let Some(ptr) = w.rusage() {
+                    let zero: libc::rusage = unsafe { std::mem::zeroed() };
+                    guest.memory().write_value(ptr, &zero)?;
+                }
+                return Ok(0);
+            }
+            let probe = w.with_options(w.options() | libc::WNOHANG);
+            let r = match guest.inject(probe).await {
+                Ok(r) => r,
+                Err(reverie::syscalls::Errno::ECHILD) => {
+                    if crate::vtrace::has_tracees(guest.pid().as_raw()) {
+                        -1
+                    } else {
+                        return Err(reverie::syscalls::Errno::ECHILD.into());
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if r == 0 {
+                // Host waitid returns 0 both for an event
+                // and for WNOHANG with no event; si_pid==0
+                // in the guest siginfo tells them apart. A
+                // blocking waitid must never return the
+                // no-event result (inner Reverie panics on
+                // it: "blocking waitid returned no status").
+                let si_pid = match w.info() {
+                    Some(ptr) => {
+                        let p = reverie::syscalls::AddrMut::from_ptr(
+                            (ptr.as_raw() + 16) as *mut i32,
+                        )
+                        .ok_or(reverie::syscalls::Errno::EFAULT)?;
+                        guest.memory().read_value(p).map_err(Error::from)?
+                    }
+                    None => 0,
+                };
+                if si_pid != 0 {
+                    // A real event landed in guest memory.
+                    return Ok(0);
+                }
+                if w.options() & libc::WNOHANG != 0 {
+                    return Ok(0);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                continue;
+            }
+            if w.options() & libc::WNOHANG != 0 {
+                return Ok(0);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    /// waitid idtype -> find_report spec pid: P_ALL any,
+    /// P_PID the pid, P_PGID any (matched as any in
+    /// find_report), P_PIDFD resolves the pidfd to its
+    /// pid (the fd number is not a pid; treating it as
+    /// one made every virtual report invisible to a
+    /// pidfd wait).
+    /// The pid a pidfd names, from the sender's fdinfo
+    /// (host /proc/<tid>/fdinfo/<fd> "Pid:" line).
+    fn pidfd_target_pid(sender_tid: i32, fd: i32) -> Option<i32> {
+        let text = std::fs::read_to_string(format!("/proc/{sender_tid}/fdinfo/{fd}")).ok()?;
+        text.lines().find_map(|l| {
+            l.strip_prefix("Pid:")
+                .and_then(|v| v.trim().parse::<i32>().ok())
+        })
+    }
+
+    fn waitid_spec(which: i32, pid: i32, sender_tid: i32) -> i32 {
+        match which {
+            0 => -1,
+            1 => pid,
+            2 => -pid,
+            3 => Self::pidfd_target_pid(sender_tid, pid).unwrap_or(-1),
+            _ => pid,
+        }
+    }
+
     fn note_process_for_kill_on_exit<T: Guest<Self>>(&self, guest: &T) {
         if !guest.config().kill_on_exit {
             return;
@@ -5806,6 +7025,125 @@ impl RootfsTool {
     ///
     /// The fallback is Ok(None) with the fallback line: the arm opens the
     /// kernel's own file.
+    /// Guest-visible TracerPid rule (design §4.5), decided
+    /// by the target's own state so every reader sees one
+    /// value: the virtual tracer's thread id when
+    /// virtual-traced; 0 for a forked guest that has not
+    /// yet exec'd; else literoot's pid, as proot shows
+    /// its pid for every guest. Unknown processes are
+    /// not intercepted.
+    fn guest_tracer_pid(pid: i32) -> Option<i32> {
+        if let Some(tracer) = crate::vtrace::tracer_of(pid) {
+            return Some(tracer);
+        }
+        crate::vtrace::ppid_of(pid)?;
+        crate::debug_log::line(
+            pid,
+            &format!("tracer_pid newborn={}", crate::vtrace::is_newborn(pid) as i32),
+        );
+        if crate::vtrace::is_newborn(pid) {
+            Some(0)
+        } else {
+            Some(std::process::id() as i32)
+        }
+    }
+
+
+    /// Rewrite only the TracerPid line of a /proc status
+    /// body; every other byte is preserved.
+    fn rewrite_status_tracer_pid(content: &str, tracer_pid: i32) -> String {
+        let mut out = String::with_capacity(content.len());
+        for line in content.split_inclusive('\n') {
+            if line.starts_with("TracerPid:") {
+                out.push_str(&format!("TracerPid:\t{tracer_pid}\n"));
+            } else {
+                out.push_str(line);
+            }
+        }
+        out
+    }
+
+    /// The pid a guest-absolute /proc status path names:
+    /// /proc/<pid>/status, /proc/self/status,
+    /// /proc/thread-self/status, and the task/<tid> forms.
+    /// Returns (tgid, tid) with tid == tgid for process
+    /// status.
+    fn proc_status_ids(abs: &std::path::Path, guest_pid: i32, guest_tid: i32) -> Option<(i32, i32)> {
+        let comps: Vec<String> = abs
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(os) => os.to_str().map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        if comps.first().map(String::as_str) != Some("proc") {
+            return None;
+        }
+        let pid_of = |s: &str| -> Option<i32> {
+            match s {
+                "self" => Some(guest_pid),
+                "thread-self" => Some(guest_pid),
+                _ => s.parse::<i32>().ok().filter(|p| *p > 0),
+            }
+        };
+        match comps.len() {
+            3 if comps[2] == "status" => {
+                let pid = pid_of(&comps[1])?;
+                let tid = if comps[1] == "thread-self" { guest_tid } else { pid };
+                Some((pid, tid))
+            }
+            5 if comps[2] == "task" && comps[4] == "status" => {
+                let pid = pid_of(&comps[1])?;
+                let tid = comps[3].parse::<i32>().ok().filter(|p| *p > 0)?;
+                Some((pid, tid))
+            }
+            _ => None,
+        }
+    }
+
+    /// Serve a guest /proc status open with a virtualized
+    /// TracerPid, or None to fall through to the host file
+    /// (not a guest status path, O_PATH, or route off).
+    /// Content is a snapshot at open time, like the
+    /// synthesized cmdline; O_PATH and fd-reopen paths are
+    /// not covered (known gaps, see commit message).
+    async fn try_open_status<T: Guest<Self>>(
+        &self,
+        guest: &mut T,
+        dirfd: i32,
+        guest_path: &std::path::Path,
+        call: CmdlineOpen,
+        flags: u64,
+    ) -> Result<Option<i64>, Error> {
+        if flags & (libc::O_PATH as u64) != 0 {
+            return Ok(None);
+        }
+        let abs = {
+            let st = self.state.lock().unwrap();
+            self.guest_abs(guest, &st, dirfd, guest_path)
+        };
+        let Some((pid, tid)) =
+            Self::proc_status_ids(&abs, guest.pid().as_raw(), guest.tid().as_raw())
+        else {
+            return Ok(None);
+        };
+        let Some(tracer_pid) = Self::guest_tracer_pid(tid).or_else(|| Self::guest_tracer_pid(pid))
+        else {
+            return Ok(None);
+        };
+        let host_status = if tid == pid {
+            format!("/proc/{pid}/status")
+        } else {
+            format!("/proc/{pid}/task/{tid}/status")
+        };
+        let Ok(content) = std::fs::read_to_string(&host_status) else {
+            return Ok(None);
+        };
+        let rewritten = Self::rewrite_status_tracer_pid(&content, tracer_pid);
+        self.open_cmdline_via_tracer(guest, rewritten.as_bytes(), call)
+            .await
+    }
+
     async fn open_cmdline_via_tracer<T: Guest<Self>>(
         &self,
         guest: &mut T,
@@ -9753,6 +11091,39 @@ static FIRST_GUEST_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::Atomic
 /// exit code when it terminates a wedged tracer session.
 static ROOT_EXIT_RAW: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
+/// Last normally-exited guest process's exit code, in exit
+/// order (proot's last_exit_status, event.c:431/662).
+/// Signalled exits never set it (event.c:436/667).
+static LAST_EXIT_CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+pub fn last_exit_update(prev: Option<i32>, raw: i32) -> Option<i32> {
+    if raw & 0x7f == 0 {
+        Some((raw >> 8) & 0xff)
+    } else {
+        prev
+    }
+}
+
+fn note_last_exit(raw: i32) {
+    let prev = match LAST_EXIT_CODE.load(std::sync::atomic::Ordering::SeqCst) {
+        -1 => None,
+        c => Some(c),
+    };
+    if let Some(code) = last_exit_update(prev, raw) {
+        LAST_EXIT_CODE.store(code, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Proot's exit code: the last normal exit code, or 255
+/// when no guest exited normally (proot's last_exit_status
+/// starts at -1 and cli.c exits with it).
+pub fn proot_exit_code() -> u8 {
+    match LAST_EXIT_CODE.load(std::sync::atomic::Ordering::SeqCst) {
+        -1 => 255,
+        c => c as u8,
+    }
+}
+
 /// The root guest's recorded raw wait status, if observed.
 pub fn root_exit_raw() -> Option<i32> {
     match ROOT_EXIT_RAW.load(std::sync::atomic::Ordering::SeqCst) {
@@ -9887,6 +11258,113 @@ mod seams;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn status_tracer_pid_rewrite_only_line() {
+        let body = "Name:\ttrue\nPid:\t4242\nTracerPid:\t999\nState:\tS\n";
+        let out = super::RootfsTool::rewrite_status_tracer_pid(body, 0);
+        assert_eq!(out, "Name:\ttrue\nPid:\t4242\nTracerPid:\t0\nState:\tS\n");
+        // Byte-identical apart from the TracerPid line:
+        // stripping that line from both gives equal text.
+        let strip = |s: &str| {
+            s.lines()
+                .filter(|l| !l.starts_with("TracerPid:"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(strip(body), strip(&out));
+    }
+
+    #[test]
+    fn waitid_spec_resolves_pidfd() {
+        assert_eq!(super::RootfsTool::waitid_spec(0, 0, 1), -1);
+        assert_eq!(super::RootfsTool::waitid_spec(1, 4242, 1), 4242);
+        assert_eq!(super::RootfsTool::waitid_spec(2, 4242, 1), -4242);
+        let me = std::process::id() as i32;
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, me as libc::c_long, 0 as libc::c_long) };
+        assert!(fd >= 0);
+        let tid = unsafe { libc::gettid() } as i32;
+        assert_eq!(super::RootfsTool::waitid_spec(3, fd as i32, tid), me);
+        unsafe { libc::close(fd as i32) };
+    }
+
+    #[test]
+    fn status_tracer_pid_rule_cases() {
+        // Running untraced guests see the substrate pid,
+        // root or not (proot parity).
+        let me = std::process::id() as i32;
+        crate::vtrace::note_thread_start(424_501, me);
+        assert_eq!(super::RootfsTool::guest_tracer_pid(424_501), Some(me));
+        crate::vtrace::note_thread_start(424_502, 424_501);
+        assert_eq!(super::RootfsTool::guest_tracer_pid(424_502), Some(me));
+        // A newborn (forked, not yet exec'd) shows 0.
+        crate::vtrace::note_newborn_child(424_503, 424_501);
+        assert_eq!(super::RootfsTool::guest_tracer_pid(424_503), Some(0));
+        crate::vtrace::note_exec(424_503);
+        assert_eq!(super::RootfsTool::guest_tracer_pid(424_503), Some(me));
+        // Unknown process: no intercept.
+        assert_eq!(super::RootfsTool::guest_tracer_pid(424_599), None);
+        // Path forms.
+        assert_eq!(
+            super::RootfsTool::proc_status_ids(
+                std::path::Path::new("/proc/self/status"),
+                10,
+                11
+            ),
+            Some((10, 10))
+        );
+        assert_eq!(
+            super::RootfsTool::proc_status_ids(
+                std::path::Path::new("/proc/thread-self/status"),
+                10,
+                11
+            ),
+            Some((10, 11))
+        );
+        assert_eq!(
+            super::RootfsTool::proc_status_ids(
+                std::path::Path::new("/proc/77/task/78/status"),
+                10,
+                11
+            ),
+            Some((77, 78))
+        );
+        assert_eq!(
+            super::RootfsTool::proc_status_ids(
+                std::path::Path::new("/proc/77/cmdline"),
+                10,
+                11
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn job_stop_probe_keeps_wuntraced() {
+        use reverie::syscalls::WaitPidFlag;
+        let opts = WaitPidFlag::__WALL | WaitPidFlag::WUNTRACED;
+        let probe = super::RootfsTool::probe_options(opts);
+        assert!(probe.contains(WaitPidFlag::WUNTRACED));
+        assert!(probe.contains(WaitPidFlag::WNOHANG));
+        let plain = super::RootfsTool::probe_options(WaitPidFlag::__WALL);
+        assert!(!plain.contains(WaitPidFlag::WUNTRACED));
+        // Virtual ptrace stops are reported by find_report
+        // without WUNTRACED (vtrace::tests::
+        // ptrace_stop_reports_without_wuntraced); only the
+        // kernel probe for real job stops needs the flag.
+    }
+
+    #[test]
+    fn last_exit_proot_parity() {
+        // WIFEXITED raw = code << 8; signalled raw = signal.
+        assert_eq!(super::last_exit_update(None, 0), Some(0));
+        assert_eq!(super::last_exit_update(Some(1), 0), Some(0));
+        assert_eq!(super::last_exit_update(Some(0), 13 << 8), Some(13));
+        assert_eq!(super::last_exit_update(Some(7), 9), Some(7));
+        assert_eq!(super::last_exit_update(None, 11), None);
+        // SIGSEGV with core dump: 11 | 0x80.
+        assert_eq!(super::last_exit_update(Some(3), 139), Some(3));
+    }
+
     use super::*;
     use crate::exec_state::ExecState;
 
