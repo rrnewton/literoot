@@ -4469,6 +4469,13 @@ impl RootfsTool {
                             let iov_ptr = data.ok_or(reverie::syscalls::Errno::EFAULT)?;
                             let iov: libc::iovec = guest.memory().read_value(iov_ptr.cast()).map_err(Error::from)?;
                             let guest_len = iov.iov_len as usize;
+                            // Kernel order: find_regset and the
+                            // length-multiple check (EINVAL) come
+                            // before any regset access.
+                            crate::vtrace::regset_elem_size(nt).ok_or(Errno::EINVAL)?;
+                            if guest_len % crate::vtrace::regset_elem_size(nt).unwrap() != 0 {
+                                return Err(Errno::EINVAL.into());
+                            }
                             if x == 0x4204 {
                                 let snap = crate::vtrace::get_regset_snapshot(self_tgid, target, nt)?;
                                 let n = crate::vtrace::regset_serve_len(nt, guest_len, snap.len())?;
@@ -5782,7 +5789,6 @@ impl RootfsTool {
     async fn apply_pending_regsets<T: Guest<Self>>(&self, guest: &mut T, tid: i32) {
         for (nt, bytes) in crate::vtrace::take_regset_writes(tid) {
             if guest.set_regset(nt, &bytes).await.is_err() {
-                let _ = self;
                 crate::debug_log::line(tid, &format!("regset_apply nt={} failed", nt));
             }
         }
