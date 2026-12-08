@@ -82,6 +82,9 @@ pub struct VTracee {
     pub tracer_tid: i32,
     pub options: u64,
     pub stop: Option<VStop>,
+    /// The current stop was already returned by a wait; the
+    /// tracee stays parked but must not be reported twice.
+    pub reported: bool,
     /// Resume mode chosen by the tracer's last resume request.
     pub resume: Resume,
     /// Signal to deliver on resume (0 = suppress).
@@ -106,6 +109,7 @@ impl VTracee {
             tracer_tid,
             options: 0,
             stop: None,
+            reported: false,
             resume: Resume::Cont,
             resume_sig: 0,
             resumed: false,
@@ -304,6 +308,7 @@ pub async fn park(
             return ParkOutcome { mode: Resume::Cont, sig: 0 };
         };
         t.stop = Some(stop);
+        t.reported = false;
         t.regs = Some(regs);
         if syscall_info.is_some() {
             t.syscall_info = syscall_info;
@@ -328,6 +333,7 @@ pub async fn park(
                 Some(t) if t.resumed => {
                     let out = ParkOutcome { mode: t.resume, sig: t.resume_sig };
                     t.stop = None;
+                    t.reported = false;
                     t.resumed = false;
                     return out;
                 }
@@ -455,7 +461,7 @@ pub fn find_report(
         if let Some(raw) = t.exited {
             return Some(WaitReport { tid: *tid, status: raw, exited: true });
         }
-        if want_stopped {
+        if want_stopped && !t.reported {
             if let Some(stop) = t.stop {
                 let status = ((stop.event as i32) << 16) | (stop.sig << 8) | 0x7f;
                 return Some(WaitReport { tid: *tid, status, exited: false });
@@ -466,27 +472,16 @@ pub fn find_report(
     None
 }
 
-/// Consume a report: exits remove the entry; stops stay until
-/// resumed (a second wait without resume re-reports? kernel
-/// reports a stop once, then waits again only after resume;
-/// the stop stays recorded but `reported` tracking is folded
-/// into `resumed`: after reporting, mark the stop consumed by
-/// clearing it into a held state).
+/// Consume a report: exits remove the entry; stops stay
+/// parked until resumed, marked reported so a repeated wait
+/// does not report the same stop twice (the kernel reports a
+/// stop once, then waits again only after resume).
 pub fn consume_report(tid: i32, exited: bool) {
     let mut reg = VTRACE.lock().unwrap();
     if exited {
         reg.tracees.remove(&tid);
     } else if let Some(t) = reg.tracees.get_mut(&tid) {
-        // The stop is now reported; the tracee stays parked
-        // (its handler loop waits on `resumed`), but a repeated
-        // wait must not report the same stop twice. Move the
-        // stop into event_msg-adjacent held state: clear stop
-        // and remember via resumed=false + stop=None + a
-        // sentinel: reuse `interrupt_pending` is wrong; use stop
-        // sig 0 as "reported, still parked".
-        if let Some(stop) = t.stop {
-            t.stop = Some(VStop { sig: 0, event: stop.event });
-        }
+        t.reported = true;
     }
 }
 
