@@ -2239,7 +2239,10 @@ impl Tool for RootfsTool {
         // Setuid/setgid exec under fake identity: euid/suid take
         // the file owner's fake id (owner == real caller maps to
         // 0 by proot's fake-id rule; test-getresid-native).
-        if self.fake_ids(guest).is_some() {
+        // Identity-only (-i with the caller's own ids) included:
+        // its fake state starts equal to the real ids, but a suid
+        // exec still moves the fake euid to the mapped owner.
+        if self.fake_cred_ids(guest).is_some() {
             use std::os::unix::fs::MetadataExt as _;
             let exe = self.own_exe_route(guest, libc::AT_FDCWD);
             // Best-effort, as before the link budget: a tree changed
@@ -2250,7 +2253,7 @@ impl Tool for RootfsTool {
                 let mode = md.permissions().mode();
                 let real_uid = unsafe { libc::getuid() };
                 let real_gid = unsafe { libc::getgid() };
-                let fake_cfg = self.fake_ids(guest);
+                let fake_cfg = self.fake_cred_ids(guest);
                 let mut st = self.state.lock().unwrap();
                 let f = st.fake.get_or_insert_with(|| init_fake(fake_cfg));
                 {
@@ -2307,7 +2310,7 @@ impl Tool for RootfsTool {
         // handle_post_exec runs at the first trapped syscall
         // with live stack frames below the pointer, so
         // in-guest kompat auxv adjustment is not implemented.
-        let fake = self.fake_ids(guest);
+        let fake = self.fake_cred_ids(guest);
         let zero_hwcap = guest
             .config()
             .kernel_release
@@ -4374,26 +4377,26 @@ impl Tool for RootfsTool {
                 outcome
             }
             // ---- identity (fake-root / -i, design §4.4) ----
-            Syscall::Getuid(_) if self.fake_ids(guest).is_some() => {
+            Syscall::Getuid(_) if self.fake_cred_ids(guest).is_some() => {
                 Ok(self.fake_state(guest)[0] as i64)
             }
-            Syscall::Geteuid(_) if self.fake_ids(guest).is_some() => {
+            Syscall::Geteuid(_) if self.fake_cred_ids(guest).is_some() => {
                 Ok(self.fake_state(guest)[1] as i64)
             }
-            Syscall::Getgid(_) if self.fake_ids(guest).is_some() => {
+            Syscall::Getgid(_) if self.fake_cred_ids(guest).is_some() => {
                 Ok(self.fake_state(guest)[3] as i64)
             }
-            Syscall::Getegid(_) if self.fake_ids(guest).is_some() => {
+            Syscall::Getegid(_) if self.fake_cred_ids(guest).is_some() => {
                 Ok(self.fake_state(guest)[4] as i64)
             }
-            Syscall::Getresuid(gr) if self.fake_ids(guest).is_some() => {
+            Syscall::Getresuid(gr) if self.fake_cred_ids(guest).is_some() => {
                 let f = self.fake_state(guest);
                 self.write_one_id(guest, gr.ruid(), f[0]);
                 self.write_one_id(guest, gr.euid(), f[1]);
                 self.write_one_id(guest, gr.suid(), f[2]);
                 Ok(0)
             }
-            Syscall::Getresgid(gr) if self.fake_ids(guest).is_some() => {
+            Syscall::Getresgid(gr) if self.fake_cred_ids(guest).is_some() => {
                 let f = self.fake_state(guest);
                 self.write_one_id(guest, gr.rgid(), f[3]);
                 self.write_one_id(guest, gr.egid(), f[4]);
