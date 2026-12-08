@@ -265,17 +265,20 @@ served from replicated state or post-processed. **M1 scope:**
 as known-partial; proot itself is imperfect here — the oracle records
 proot's actual output, not an ideal).
 
-`/proc/<pid>/status` `TracerPid` is virtualized (a literoot-specific
-rule; proot does not rewrite it and shows the substrate pid for every
-guest): the virtual tracer's pid when the process is virtual-traced;
-literoot's pid for a session-root guest (its parent is literoot, so
-literoot is its semantic tracer, preserving `test-kill-tracer-pid`);
-else 0. Non-root guests therefore see 0 where proot shows its pid —
-closer to native, and it changes what anti-debug `TracerPid` checks
-see. Only the `TracerPid` line changes; content is a snapshot at
-open time. Known gaps: `O_PATH` opens and fd-reopen paths
-(`/proc/self/fd/N`), and reads on an fd opened before the process
-was traced, still see the host value.
+`/proc/<pid>/status` `TracerPid` is virtualized by a rule decided
+only by the target's own state, so every reader sees one value: the
+virtual tracer's pid when the process is virtual-traced; 0 while an
+untraced guest has a pending or active synthesized job stop; else
+literoot's pid. Proot does not rewrite `TracerPid` and shows the
+substrate pid for every guest; the one difference is job-stopped
+untraced guests, which show 0 here (the native value, and the state
+a nested Reverie spawn bind requires before `PTRACEME` lands).
+Running guests see the substrate pid as under proot, so
+anti-debug `TracerPid` checks and `test-kill-tracer-pid` behave as
+under proot. Only the `TracerPid` line changes; content is a
+snapshot at open time. Known gaps: `O_PATH` opens and fd-reopen
+paths (`/proc/self/fd/N`), and reads on an fd opened before the
+process was traced, still see the host value.
 
 ### 4.6 `io_uring` path ops
 

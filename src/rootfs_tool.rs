@@ -2834,6 +2834,7 @@ impl Tool for RootfsTool {
             reverie::syscalls::Sysno::clone | reverie::syscalls::Sysno::clone3 => true,
             _ => false,
         };
+        Self::note_signal_send_syscall(vt_nr, vt_args, vt_tid);
         let result = match vt_skip {
             Some(ret) => Ok(ret),
             None => self.dispatch_syscall_inner(guest, syscall, swallow_armed).await,
@@ -6923,23 +6924,55 @@ impl RootfsTool {
     ///
     /// The fallback is Ok(None) with the fallback line: the arm opens the
     /// kernel's own file.
-    /// Guest-visible TracerPid rule (design §4.5): the
-    /// virtual tracer when virtual-traced; literoot's pid
-    /// for a session-root guest (its parent is literoot, so
-    /// literoot is its semantic tracer, as proot is for
-    /// its root guests); else 0. Proot shows the substrate
-    /// pid for every guest; non-root guests here see 0,
-    /// closer to native.
+    /// Guest-visible TracerPid rule (design §4.5), decided
+    /// by the target's own state so every reader sees one
+    /// value: the virtual tracer when virtual-traced; 0
+    /// while an untraced guest has a pending or active
+    /// synthesized job stop (the native value, and the
+    /// state Reverie's spawn bind requires); else
+    /// literoot's pid, as proot shows its pid for every
+    /// guest. Unknown processes are not intercepted.
     fn guest_tracer_pid(pid: i32) -> Option<i32> {
         if let Some(tracer) = crate::vtrace::tracer_of(pid) {
             return Some(tracer);
         }
-        let ppid = crate::vtrace::ppid_of(pid)?;
-        if ppid == std::process::id() as i32 {
-            Some(ppid)
-        } else {
+        crate::vtrace::ppid_of(pid)?;
+        if crate::vtrace::jobstop_active(pid) {
             Some(0)
+        } else {
+            Some(std::process::id() as i32)
         }
+    }
+
+    /// The pid a pidfd names, from the sender's fdinfo
+    /// (host /proc/<tid>/fdinfo/<fd> "Pid:" line).
+    fn pidfd_target_pid(sender_tid: i32, fd: i32) -> Option<i32> {
+        let text = std::fs::read_to_string(format!("/proc/{sender_tid}/fdinfo/{fd}")).ok()?;
+        text.lines().find_map(|l| {
+            l.strip_prefix("Pid:")
+                .and_then(|v| v.trim().parse::<i32>().ok())
+        })
+    }
+
+    /// Mark pending job stops for every signal-send
+    /// syscall shape (kill, tgkill, tkill, rt_sigqueueinfo,
+    /// rt_tgsigqueueinfo, pidfd_send_signal) before
+    /// dispatch, synchronously in the sender.
+    fn note_signal_send_syscall(nr: reverie::syscalls::Sysno, args: [u64; 6], sender_tid: i32) {
+        use reverie::syscalls::Sysno;
+        let (target, sig) = match nr {
+            Sysno::kill => (args[0] as i32, args[1] as i32),
+            Sysno::tgkill => (args[1] as i32, args[2] as i32),
+            Sysno::tkill => (args[0] as i32, args[1] as i32),
+            Sysno::rt_sigqueueinfo => (args[0] as i32, args[1] as i32),
+            Sysno::rt_tgsigqueueinfo => (args[1] as i32, args[2] as i32),
+            _ if nr as usize == libc::SYS_pidfd_send_signal as usize => (
+                Self::pidfd_target_pid(sender_tid, args[0] as i32).unwrap_or(0),
+                args[1] as i32,
+            ),
+            _ => return,
+        };
+        crate::vtrace::note_signal_send(target, sig);
     }
 
     /// Rewrite only the TracerPid line of a /proc status
@@ -11169,13 +11202,18 @@ mod tests {
 
     #[test]
     fn status_tracer_pid_rule_cases() {
-        // Session root: ppid is literoot's own pid.
+        // Running untraced guests see the substrate pid,
+        // root or not (proot parity).
         let me = std::process::id() as i32;
         crate::vtrace::note_thread_start(424_501, me);
         assert_eq!(super::RootfsTool::guest_tracer_pid(424_501), Some(me));
-        // Non-root untraced: 0.
         crate::vtrace::note_thread_start(424_502, 424_501);
+        assert_eq!(super::RootfsTool::guest_tracer_pid(424_502), Some(me));
+        // A pending job stop shows 0 until SIGCONT.
+        crate::vtrace::note_signal_send(424_502, libc::SIGSTOP);
         assert_eq!(super::RootfsTool::guest_tracer_pid(424_502), Some(0));
+        crate::vtrace::note_signal_send(424_502, libc::SIGCONT);
+        assert_eq!(super::RootfsTool::guest_tracer_pid(424_502), Some(me));
         // Unknown process: no intercept.
         assert_eq!(super::RootfsTool::guest_tracer_pid(424_599), None);
         // Path forms.

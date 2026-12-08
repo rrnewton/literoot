@@ -198,6 +198,41 @@ pub static JOBCONT: LazyLock<Mutex<HashSet<i32>>> = LazyLock::new(|| Mutex::new(
 /// (separate from JOBCONT, which the parked task consumes).
 pub static JOBCONT_REPORT: LazyLock<Mutex<HashSet<i32>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+/// Tids with a SIGSTOP sent but not yet parked: marked
+/// synchronously in the sender's dispatch so a status
+/// reader racing the target's park (Reverie's spawn
+/// bind) already sees the job stop. Cleared on SIGCONT,
+/// SIGKILL and exit.
+pub static JOBSTOP_PENDING: LazyLock<Mutex<HashSet<i32>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+pub fn jobstop_pending_add(tid: i32) {
+    JOBSTOP_PENDING.lock().unwrap().insert(tid);
+}
+
+pub fn jobstop_pending_clear(tid: i32) {
+    JOBSTOP_PENDING.lock().unwrap().remove(&tid);
+}
+
+/// Pending or active synthesized job stop.
+pub fn jobstop_active(tid: i32) -> bool {
+    JOBSTOP_PENDING.lock().unwrap().contains(&tid)
+        || JOBSTOP.lock().unwrap().contains_key(&tid)
+}
+
+/// Record a guest signal send for the TracerPid rule:
+/// SIGSTOP to an untraced guest marks a pending job
+/// stop; SIGCONT/SIGKILL clear it.
+pub fn note_signal_send(target_tid: i32, sig: i32) {
+    if target_tid <= 0 {
+        return;
+    }
+    if sig == libc::SIGSTOP && !is_traced(target_tid) {
+        jobstop_pending_add(target_tid);
+    } else if sig == libc::SIGCONT || sig == libc::SIGKILL {
+        jobstop_pending_clear(target_tid);
+    }
+}
 
 pub fn jobstop_add(tid: i32) {
     JOBSTOP.lock().unwrap().insert(tid, false);
@@ -209,6 +244,7 @@ pub fn jobstop_take_cont(tid: i32) -> bool {
 }
 
 pub fn jobstop_cont(tid: i32) {
+    jobstop_pending_clear(tid);
     if JOBSTOP.lock().unwrap().contains_key(&tid) {
         JOBCONT.lock().unwrap().insert(tid);
         JOBCONT_REPORT.lock().unwrap().insert(tid);
@@ -855,6 +891,7 @@ pub fn note_exit(tid: i32, raw_status: i32) {
     JOBSTOP.lock().unwrap().remove(&tid);
     JOBCONT.lock().unwrap().remove(&tid);
     JOBCONT_REPORT.lock().unwrap().remove(&tid);
+    jobstop_pending_clear(tid);
     if let Some(tracer_tgid) = tracer_tgid {
         let (code, status) = if raw_status & 0x7f == 0 {
             (libc::CLD_EXITED, (raw_status >> 8) & 0xff)
@@ -1215,15 +1252,80 @@ mod tests {
         let (parent, child) = (424_301, 424_302);
         note_thread_start(child, parent);
         jobstop_add(child);
-        assert!(find_report(parent, -1, false, true, true).is_none());
+        assert!(find_report(parent, -1, true, true, false, true, true).is_none());
         jobstop_cont(child);
-        let rep = find_report(parent, -1, false, true, true).unwrap();
+        let rep = find_report(parent, -1, true, true, false, true, true).unwrap();
         assert_eq!(rep.status, 0xffff);
         assert_eq!(rep.cld_code, libc::CLD_CONTINUED);
-        assert!(find_report(parent, -1, false, true, true).is_some());
+        assert!(find_report(parent, -1, true, true, false, true, true).is_some());
         consume_report(child, false, libc::CLD_CONTINUED);
-        assert!(find_report(parent, -1, false, true, true).is_none());
+        assert!(find_report(parent, -1, true, true, false, true, true).is_none());
         jobstop_clear(child);
+    }
+
+    #[test]
+    fn wait_report_gating_by_kind() {
+        let (tracer, child) = (424_601, 424_602);
+        note_thread_start(child, tracer);
+        // Register a stopped tracee with an exit pending
+        // on a second tid for the exit gate.
+        {
+            let mut reg = VTRACE.lock().unwrap();
+            let mut t = VTracee::new(tracer, tracer);
+            t.stop = Some(VStop { sig: libc::SIGTRAP, event: EVENT_EXEC, signal_stop: false });
+            reg.tracees.insert(child, t);
+            let mut e = VTracee::new(tracer, tracer);
+            e.exited = Some(0);
+            reg.tracees.insert(424_603, e);
+        }
+        // waitid WSTOPPED-only: the stop reports, the exit does not.
+        let rep = find_report(tracer, -1, false, true, true, false, true).unwrap();
+        assert_eq!(rep.tid, child);
+        assert!(!rep.exited);
+        // waitid WEXITED-only: the exit reports, the stop does not.
+        let rep = find_report(tracer, -1, true, false, false, false, true).unwrap();
+        assert_eq!(rep.tid, 424_603);
+        assert!(rep.exited);
+        // waitid with neither: nothing.
+        assert!(find_report(tracer, -1, false, false, false, false, true).is_none());
+        let mut reg = VTRACE.lock().unwrap();
+        reg.tracees.remove(&child);
+        reg.tracees.remove(&424_603);
+    }
+
+    #[test]
+    fn jobstop_pending_marked_at_send() {
+        let child = 424_801;
+        note_thread_start(child, 424_800);
+        assert!(!jobstop_active(child));
+        note_signal_send(child, libc::SIGSTOP);
+        assert!(jobstop_active(child));
+        note_signal_send(child, libc::SIGCONT);
+        assert!(!jobstop_active(child));
+        note_signal_send(child, libc::SIGSTOP);
+        note_signal_send(child, libc::SIGKILL);
+        assert!(!jobstop_active(child));
+        // Other signals do not mark.
+        note_signal_send(child, libc::SIGTERM);
+        assert!(!jobstop_active(child));
+    }
+
+    #[test]
+    fn syscall_info_none_at_non_syscall_stop() {
+        assert_eq!(syscall_info_actual_size(0), 24);
+        assert_eq!(syscall_info_actual_size(1), 80);
+        assert_eq!(syscall_info_actual_size(2), 33);
+        let (tracer, child) = (424_701, 424_702);
+        note_thread_start(child, tracer);
+        {
+            let mut reg = VTRACE.lock().unwrap();
+            let mut t = VTracee::new(tracer, tracer);
+            t.stop = Some(VStop { sig: libc::SIGTRAP, event: EVENT_EXEC, signal_stop: false });
+            reg.tracees.insert(child, t);
+        }
+        let info = get_syscall_info(tracer, child).unwrap();
+        assert_eq!(info.op, 0);
+        VTRACE.lock().unwrap().tracees.remove(&child);
     }
 
     #[test]
