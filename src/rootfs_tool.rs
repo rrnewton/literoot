@@ -2847,6 +2847,18 @@ impl Tool for RootfsTool {
             Some(ret) => Ok(ret),
             None => self.dispatch_syscall_inner(guest, syscall, swallow_armed).await,
         };
+        // Record every fork child (spawner thread + newborn
+        // mark) whether or not the parent is virtual-traced:
+        // a guest tracer's spawn bind reads the child's
+        // TracerPid in this window.
+        if fork_like && vt_skip.is_none() {
+            if let Ok(child) = result {
+                if child > 0 {
+                    crate::vtrace::note_spawner(child as i32, vt_tid);
+                    crate::vtrace::note_newborn_child(child as i32, guest.pid().as_raw());
+                }
+            }
+        }
         // Guest-ptrace fork/clone event stop, or syscall-exit stop.
         if crate::vtrace::is_traced(vt_tid) {
             let mut fork_event = None;
@@ -2898,8 +2910,6 @@ impl Tool for RootfsTool {
                             }
                             _ => crate::vtrace::EVENT_CLONE,
                         };
-                        crate::vtrace::note_spawner(child as i32, vt_tid);
-                        crate::vtrace::note_newborn_child(child as i32, guest.pid().as_raw());
                         fork_event = crate::vtrace::note_fork_child(vt_tid, child as i32, event)
                             .map(|e| (e, child as u64));
                     }
