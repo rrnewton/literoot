@@ -6964,7 +6964,7 @@ impl RootfsTool {
         guest: &mut T,
         dirfd: i32,
         guest_path: &std::path::Path,
-        call: CmdlineOpen<T>,
+        call: CmdlineOpen,
         flags: u64,
     ) -> Result<Option<i64>, Error> {
         if flags & (libc::O_PATH as u64) != 0 {
