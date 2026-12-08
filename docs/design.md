@@ -268,11 +268,13 @@ proot's actual output, not an ideal).
 `/proc/<pid>/status` `TracerPid` is virtualized by a rule decided
 only by the target's own state, so every reader sees one value: the
 virtual tracer's pid when the process is virtual-traced; 0 while an
-untraced guest has a pending or active synthesized job stop; else
-literoot's pid. Proot does not rewrite `TracerPid` and shows the
-substrate pid for every guest; the one difference is job-stopped
-untraced guests, which show 0 here (the native value, and the state
-a nested Reverie spawn bind requires before `PTRACEME` lands).
+untraced guest has a pending or active synthesized job stop, and
+while a forked guest has not yet exec'd (the spawn-bind window:
+a guest tracer reads `TracerPid` after fork, before the child's
+`PTRACEME`, and the native value there is 0); else literoot's pid.
+Proot does not rewrite `TracerPid` and shows the substrate pid for
+every guest; the differences are those two windows, which show 0
+here (the native value).
 Running guests see the substrate pid as under proot, so
 anti-debug `TracerPid` checks and `test-kill-tracer-pid` behave as
 under proot. Only the `TracerPid` line changes; content is a

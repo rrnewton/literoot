@@ -2455,6 +2455,7 @@ impl Tool for RootfsTool {
         // handle_post_exec runs at the first trapped syscall
         // with live stack frames below the pointer, so
         // in-guest kompat auxv adjustment is not implemented.
+        crate::vtrace::note_exec(guest.pid().as_raw());
         // Guest-ptrace exec stop: a traced task stops with
         // SIGTRAP after execve (PTRACE_EVENT_EXEC when the
         // tracer asked for it), before the new image runs.
@@ -2891,6 +2892,7 @@ impl Tool for RootfsTool {
                             _ => crate::vtrace::EVENT_CLONE,
                         };
                         crate::vtrace::note_spawner(child as i32, vt_tid);
+                        crate::vtrace::note_newborn_child(child as i32, guest.pid().as_raw());
                         fork_event = crate::vtrace::note_fork_child(vt_tid, child as i32, event)
                             .map(|e| (e, child as u64));
                     }
@@ -6950,7 +6952,7 @@ impl RootfsTool {
             return Some(tracer);
         }
         crate::vtrace::ppid_of(pid)?;
-        let active = crate::vtrace::jobstop_active(pid);
+        let active = crate::vtrace::jobstop_active(pid) || crate::vtrace::is_newborn(pid);
         crate::debug_log::line(pid, &format!("tracer_pid jobstop_active={}", active as i32));
         if active {
             Some(0)
@@ -11297,6 +11299,11 @@ mod tests {
         assert_eq!(super::RootfsTool::guest_tracer_pid(424_501), Some(me));
         crate::vtrace::note_thread_start(424_502, 424_501);
         assert_eq!(super::RootfsTool::guest_tracer_pid(424_502), Some(me));
+        // A newborn (forked, not yet exec'd) shows 0.
+        crate::vtrace::note_newborn_child(424_503, 424_501);
+        assert_eq!(super::RootfsTool::guest_tracer_pid(424_503), Some(0));
+        crate::vtrace::note_exec(424_503);
+        assert_eq!(super::RootfsTool::guest_tracer_pid(424_503), Some(me));
         // A pending job stop shows 0 until SIGCONT.
         crate::vtrace::note_signal_send(424_502, libc::SIGSTOP);
         assert_eq!(super::RootfsTool::guest_tracer_pid(424_502), Some(0));

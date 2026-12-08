@@ -185,6 +185,10 @@ pub struct Registry {
     /// TRACEME tracer identity is the forking thread, and
     /// TracerPid names that thread, not the process.
     pub spawner_tids: HashMap<i32, i32>,
+    /// Process leaders forked but not yet exec'd: the
+    /// spawn-bind window where a guest tracer reads
+    /// TracerPid before TRACEME (native value 0).
+    pub newborn: std::collections::HashSet<i32>,
 }
 
 pub static VTRACE: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
@@ -392,6 +396,25 @@ pub fn tracer_of(tid: i32) -> Option<i32> {
         .tracees
         .get(&tid)
         .map(|t| t.tracer_tid)
+}
+
+/// Record a forked process leader before its parent
+/// resumes: parent pid plus the newborn mark, so a
+/// spawn-bind status read racing the child's thread
+/// start already sees both.
+pub fn note_newborn_child(child_tid: i32, parent_tgid: i32) {
+    let mut reg = VTRACE.lock().unwrap();
+    reg.ppids.insert(child_tid, parent_tgid);
+    reg.newborn.insert(child_tid);
+}
+
+pub fn is_newborn(tid: i32) -> bool {
+    VTRACE.lock().unwrap().newborn.contains(&tid)
+}
+
+/// The guest exec'd: the newborn window ends.
+pub fn note_exec(tid: i32) {
+    VTRACE.lock().unwrap().newborn.remove(&tid);
 }
 
 /// Record the forking thread for a new child (clone/fork
@@ -1311,6 +1334,16 @@ mod tests {
         let mut reg = VTRACE.lock().unwrap();
         reg.tracees.remove(&child);
         reg.tracees.remove(&424_603);
+    }
+
+    #[test]
+    fn newborn_child_marked_at_fork_dispatch() {
+        let child = 424_960;
+        note_newborn_child(child, 424_950);
+        assert!(is_newborn(child));
+        assert_eq!(ppid_of(child), Some(424_950));
+        note_exec(child);
+        assert!(!is_newborn(child));
     }
 
     #[test]
