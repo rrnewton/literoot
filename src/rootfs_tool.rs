@@ -2163,15 +2163,18 @@ impl Tool for RootfsTool {
             || crate::vtrace::is_stopped(guest.tid().as_raw())
         {
             let regs = guest.regs().await;
+            let regsets = Self::snapshot_regsets(guest).await;
             let out = crate::vtrace::park(
                 guest.tid().as_raw(),
                 crate::vtrace::VStop { sig: libc::SIGSTOP, event: 0, signal_stop: false },
                 regs,
+                regsets,
                 None,
                 None,
                 0,
             )
             .await;
+            self.apply_pending_regsets(guest, guest.tid().await;
             if let Some(mut r) = crate::vtrace::take_regs(guest.tid().as_raw()) {
                 if out.mode == crate::vtrace::Resume::Step {
                     crate::vtrace::set_step_flag(&mut r);
@@ -2268,6 +2271,7 @@ impl Tool for RootfsTool {
                 return Ok(Some(signal));
             }
             let regs = guest.regs().await;
+            let regsets = Self::snapshot_regsets(guest).await;
             let mut info = [0u8; 128];
             info[0..4].copy_from_slice(&raw.to_ne_bytes());
             let stop = if raw == libc::SIGSTOP && crate::vtrace::take_interrupt(tid) {
@@ -2279,11 +2283,13 @@ impl Tool for RootfsTool {
                 tid,
                 stop,
                 regs,
+                regsets,
                 None,
                 Some(info),
                 0,
             )
             .await;
+            self.apply_pending_regsets(guest, tid).await;
             if let Some(mut r) = crate::vtrace::take_regs(tid) {
                 if out.mode == crate::vtrace::Resume::Step {
                     crate::vtrace::set_step_flag(&mut r);
@@ -2316,6 +2322,7 @@ impl Tool for RootfsTool {
         }
         if crate::vtrace::is_traced(tid) && signal != libc::SIGKILL {
             let regs = guest.regs().await;
+            let regsets = Self::snapshot_regsets(guest).await;
             let mut info = [0u8; 128];
             info[0..4].copy_from_slice(&signal.to_ne_bytes());
             let stop = if signal == libc::SIGSTOP && crate::vtrace::take_interrupt(tid) {
@@ -2327,11 +2334,13 @@ impl Tool for RootfsTool {
                 tid,
                 stop,
                 regs,
+                regsets,
                 None,
                 Some(info),
                 0,
             )
             .await;
+            self.apply_pending_regsets(guest, tid).await;
             if let Some(mut r) = crate::vtrace::take_regs(tid) {
                 if out.mode == crate::vtrace::Resume::Step {
                     crate::vtrace::set_step_flag(&mut r);
@@ -2465,6 +2474,7 @@ impl Tool for RootfsTool {
         // tracer asked for it), before the new image runs.
         if crate::vtrace::is_traced(guest.tid().as_raw()) {
             let mut regs = guest.regs().await;
+            let regsets = Self::snapshot_regsets(guest).await;
             // Kernel start_thread zeroes the return register
             // (ax=0, process.c:153); strace reads it at the
             // exec event to print the execve result.
@@ -2489,11 +2499,13 @@ impl Tool for RootfsTool {
                 guest.tid().as_raw(),
                 crate::vtrace::VStop { sig: libc::SIGTRAP, event, signal_stop: false },
                 regs,
+                regsets,
                 None,
                 None,
                 old_vpid as u64,
             )
             .await;
+            self.apply_pending_regsets(guest, guest.tid().await;
             if let Some(mut r) = crate::vtrace::take_regs(guest.tid().as_raw()) {
                 if out.mode == crate::vtrace::Resume::Step {
                     crate::vtrace::set_step_flag(&mut r);
@@ -2509,6 +2521,7 @@ impl Tool for RootfsTool {
             // Emit it: rax=0, EXIT info, eventmsg EXIT.
             if out.mode == crate::vtrace::Resume::Syscall && out.sig == 0 {
                 let mut regs = guest.regs().await;
+                let regsets = Self::snapshot_regsets(guest).await;
                 #[cfg(target_arch = "x86_64")]
                 {
                     regs.rax = 0;
@@ -2529,6 +2542,7 @@ impl Tool for RootfsTool {
                     guest.tid().as_raw(),
                     crate::vtrace::VStop { sig, event: 0, signal_stop: false },
                     regs,
+                    regsets,
                     Some(crate::vtrace::SyscallInfo {
                         op: 2,
                         nr: reverie::syscalls::Sysno::execve as i64,
@@ -2540,6 +2554,7 @@ impl Tool for RootfsTool {
                     2,
                 )
                 .await;
+                self.apply_pending_regsets(guest, guest.tid().await;
                 if let Some(mut r) = crate::vtrace::take_regs(guest.tid().as_raw()) {
                     if out.mode == crate::vtrace::Resume::Step {
                         crate::vtrace::set_step_flag(&mut r);
@@ -2817,6 +2832,7 @@ impl Tool for RootfsTool {
             && crate::vtrace::resume_mode(vt_tid) == Some(crate::vtrace::Resume::Syscall);
         if vt_syscall_stop {
             let regs = guest.regs().await;
+            let regsets = Self::snapshot_regsets(guest).await;
             let sig = if crate::vtrace::options_of(vt_tid) & crate::vtrace::O_TRACESYSGOOD != 0 {
                 libc::SIGTRAP | 0x80
             } else {
@@ -2826,6 +2842,7 @@ impl Tool for RootfsTool {
                 vt_tid,
                 crate::vtrace::VStop { sig, event: 0, signal_stop: false },
                 regs,
+                regsets,
                 Some(crate::vtrace::SyscallInfo {
                     op: 1,
                     nr: vt_nr as i64,
@@ -2837,6 +2854,7 @@ impl Tool for RootfsTool {
                 1,
             )
             .await;
+            self.apply_pending_regsets(guest, vt_tid).await;
             if let Some(mut r) = crate::vtrace::take_regs(vt_tid) {
                 if out.mode == crate::vtrace::Resume::Step {
                     crate::vtrace::set_step_flag(&mut r);
@@ -2964,15 +2982,18 @@ impl Tool for RootfsTool {
             }
             if let Some((event, child_pid)) = fork_event {
                 let regs = guest.regs().await;
+                let regsets = Self::snapshot_regsets(guest).await;
                 let out = crate::vtrace::park(
                     vt_tid,
                     crate::vtrace::VStop { sig: libc::SIGTRAP, event, signal_stop: false },
                     regs,
+                    regsets,
                     None,
                     None,
                     child_pid,
                 )
                 .await;
+                self.apply_pending_regsets(guest, vt_tid).await;
                 if let Some(mut r) = crate::vtrace::take_regs(vt_tid) {
                     if out.mode == crate::vtrace::Resume::Step {
                         crate::vtrace::set_step_flag(&mut r);
@@ -3003,6 +3024,7 @@ impl Tool for RootfsTool {
                 // the syscall result (GETREGS at an exit stop
                 // reads rax/x0).
                 let mut regs = guest.regs().await;
+                let regsets = Self::snapshot_regsets(guest).await;
                 #[cfg(target_arch = "x86_64")]
                 {
                     regs.rax = ret as u64;
@@ -3020,6 +3042,7 @@ impl Tool for RootfsTool {
                     vt_tid,
                     crate::vtrace::VStop { sig, event: 0, signal_stop: false },
                     regs,
+                    regsets,
                     Some(crate::vtrace::SyscallInfo {
                         op: 2,
                         nr: vt_nr as i64,
@@ -3031,6 +3054,7 @@ impl Tool for RootfsTool {
                     2,
                 )
                 .await;
+                self.apply_pending_regsets(guest, vt_tid).await;
                 if let Some(mut r) = crate::vtrace::take_regs(vt_tid) {
                     if out.mode == crate::vtrace::Resume::Step {
                         crate::vtrace::set_step_flag(&mut r);
@@ -4433,36 +4457,50 @@ impl RootfsTool {
                     x if x == 0x4204 || x == 0x4205 => {
                         // GETREGSET/SETREGSET: addr = NT type, data = iovec*.
                         if addr_raw != 1 {
-                            // NT_X86_XSTATE / NT_FPREGSET et al:
-                            // pass the host regset through (the
-                            // host kernel applies ptrace_regset
-                            // truncation and iov_len write-back).
+                            // FP/XSTATE et al: serve the park
+                            // snapshot with kernel ptrace_regset
+                            // rules (EINVAL on a non-multiple
+                            // length or unknown type, length
+                            // truncated and written back). Host
+                            // passthrough cannot work from tool
+                            // threads (ptrace_check_attach needs
+                            // the tracer thread).
+                            let nt = addr_raw as u32;
                             let iov_ptr = data.ok_or(reverie::syscalls::Errno::EFAULT)?;
                             let iov: libc::iovec = guest.memory().read_value(iov_ptr.cast()).map_err(Error::from)?;
-                            let cap = (iov.iov_len as usize).min(16384);
-                            let mut buf = vec![0u8; cap];
-                            if x == 0x4205 && cap > 0 {
-                                let src = reverie::syscalls::AddrMut::from_ptr(
-                                    iov.iov_base as *mut u8,
-                                )
-                                .ok_or(reverie::syscalls::Errno::EFAULT)?;
-                                guest.memory().read_exact(src, &mut buf).map_err(Error::from)?;
+                            let guest_len = iov.iov_len as usize;
+                            if x == 0x4204 {
+                                let snap = crate::vtrace::get_regset_snapshot(self_tgid, target, nt)?;
+                                let n = crate::vtrace::regset_serve_len(nt, guest_len, snap.len())?;
+                                if n > 0 {
+                                    let dst = reverie::syscalls::AddrMut::from_ptr(
+                                        iov.iov_base as *mut u8,
+                                    )
+                                    .ok_or(reverie::syscalls::Errno::EFAULT)?;
+                                    guest.memory().write_exact(dst, &snap[..n]).map_err(Error::from)?;
+                                }
+                                let new_iov = libc::iovec { iov_base: iov.iov_base, iov_len: n };
+                                guest.memory().write_value(iov_ptr.cast(), &new_iov).map_err(Error::from)?;
+                            } else {
+                                let cap = guest_len.min(16384);
+                                let mut buf = vec![0u8; cap];
+                                if cap > 0 {
+                                    let src = reverie::syscalls::AddrMut::from_ptr(
+                                        iov.iov_base as *mut u8,
+                                    )
+                                    .ok_or(reverie::syscalls::Errno::EFAULT)?;
+                                    guest.memory().read_exact(src, &mut buf).map_err(Error::from)?;
+                                }
+                                // Validate the full guest length
+                                // against the kernel rule before
+                                // capping the stored bytes.
+                                let total = crate::vtrace::get_regset_snapshot(self_tgid, target, nt)?.len();
+                                let n = crate::vtrace::regset_serve_len(nt, guest_len, total)?;
+                                buf.truncate(n.min(cap));
+                                let written = crate::vtrace::set_regset_pending(self_tgid, target, nt, buf)?;
+                                let new_iov = libc::iovec { iov_base: iov.iov_base, iov_len: written };
+                                guest.memory().write_value(iov_ptr.cast(), &new_iov).map_err(Error::from)?;
                             }
-                            let host_len = crate::vtrace::host_regset(
-                                target,
-                                x == 0x4204,
-                                addr_raw as u32,
-                                &mut buf,
-                            )?;
-                            if x == 0x4204 && host_len > 0 {
-                                let dst = reverie::syscalls::AddrMut::from_ptr(
-                                    iov.iov_base as *mut u8,
-                                )
-                                .ok_or(reverie::syscalls::Errno::EFAULT)?;
-                                guest.memory().write_exact(dst, &buf[..host_len.min(cap)]).map_err(Error::from)?;
-                            }
-                            let new_iov = libc::iovec { iov_base: iov.iov_base, iov_len: host_len };
-                            guest.memory().write_value(iov_ptr.cast(), &new_iov).map_err(Error::from)?;
                             return Ok(0);
                         }
                         crate::debug_log::line(
@@ -5719,6 +5757,37 @@ impl RootfsTool {
         }
     }
 
+    /// Snapshots the tracee's raw regsets at a stop, beside
+    /// the regs snapshot: GETREGSET serves these bytes (host
+    /// ptrace regset reads only work from the tracer thread).
+    /// A backend without regset support yields no snapshot,
+    /// and GETREGSET then answers ESRCH.
+    async fn snapshot_regsets<T: Guest<Self>>(guest: &mut T) -> Vec<(u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        for &nt in crate::vtrace::SNAPSHOT_REGSETS {
+            let mut buf = vec![0u8; 16384];
+            if let Ok(n) = guest.get_regset(nt, &mut buf).await {
+                buf.truncate(n);
+                out.push((nt, buf));
+            }
+        }
+        out
+    }
+
+    /// Applies pending SETREGSET writes exactly once, before
+    /// the tracee resumes (last write per NT type already
+    /// won in vtrace). An apply failure cannot reach the
+    /// tracer, whose SETREGSET already returned; it leaves
+    /// the prior state and notes the NT type in debug.
+    async fn apply_pending_regsets<T: Guest<Self>>(&self, guest: &mut T, tid: i32) {
+        for (nt, bytes) in crate::vtrace::take_regset_writes(tid) {
+            if guest.set_regset(nt, &bytes).await.is_err() {
+                let _ = self;
+                crate::debug_log::line(tid, &format!("regset_apply nt={} failed", nt));
+            }
+        }
+    }
+
     /// Park the calling tracee in a SIGSTOP stop (or
     /// PTRACE_EVENT_STOP for a pending INTERRUPT), looping
     /// while the tracer resumes it with SIGSTOP.
@@ -5731,9 +5800,11 @@ impl RootfsTool {
                 crate::vtrace::VStop { sig: libc::SIGSTOP, event: 0, signal_stop: true }
             };
             let regs = guest.regs().await;
+            let regsets = Self::snapshot_regsets(guest).await;
             let mut info = [0u8; 128];
             info[0..4].copy_from_slice(&libc::SIGSTOP.to_ne_bytes());
-            let out = crate::vtrace::park(tid, stop, regs, None, Some(info), 0).await;
+            let out = crate::vtrace::park(tid, stop, regs, regsets, None, Some(info), 0).await;
+            self.apply_pending_regsets(guest, tid).await;
             if let Some(mut r) = crate::vtrace::take_regs(tid) {
                 if out.mode == crate::vtrace::Resume::Step {
                     crate::vtrace::set_step_flag(&mut r);

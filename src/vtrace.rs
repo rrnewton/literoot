@@ -101,6 +101,14 @@ pub struct VTracee {
     pub resumed: bool,
     pub notify: Arc<Notify>,
     pub regs: Option<libc::user_regs_struct>,
+    /// Raw regset snapshots (NT type, bytes) taken at the
+    /// current stop; GETREGSET serves these (the host regset
+    /// can only be read from the tracer thread, which tool
+    /// threads are not).
+    pub regsets: Vec<(u32, Vec<u8>)>,
+    /// SETREGSET writes waiting for the tracee's resume,
+    /// last write per NT type wins, applied exactly once.
+    pub pending_regsets: Vec<(u32, Vec<u8>)>,
     pub syscall_info: Option<SyscallInfo>,
     pub siginfo: Option<[u8; 128]>,
     pub event_msg: u64,
@@ -131,6 +139,8 @@ impl VTracee {
             resumed: false,
             notify: Arc::new(Notify::new()),
             regs: None,
+            regsets: Vec::new(),
+            pending_regsets: Vec::new(),
             syscall_info: None,
             siginfo: None,
             event_msg: 0,
@@ -622,6 +632,7 @@ pub async fn park(
     tid: i32,
     stop: VStop,
     mut regs: libc::user_regs_struct,
+    regsets: Vec<(u32, Vec<u8>)>,
     syscall_info: Option<SyscallInfo>,
     siginfo: Option<[u8; 128]>,
     event_msg: u64,
@@ -640,6 +651,7 @@ pub async fn park(
         t.stop = Some(stop);
         t.reported = false;
         t.regs = Some(regs);
+        t.regsets = regsets;
         // Kernel GET_SYSCALL_INFO reports NONE at
         // non-syscall stops (exec, signal, fork, job): a
         // park without syscall info clears any stale
@@ -1171,29 +1183,102 @@ pub fn vm_write_text(tid: i32, addr: u64, buf: &[u8]) -> Result<usize, Errno> {
     }
 }
 
-/// Host ptrace GETREGSET/SETREGSET passthrough for regsets
-/// the snapshot does not serve (NT_X86_XSTATE, NT_FPREGSET):
-/// the host kernel applies ptrace_regset semantics
-/// (iov_len % size EINVAL, iov_len truncated to the
-/// regset total and written back). Returns the host
-/// iov_len after the call.
-pub fn host_regset(tid: i32, get: bool, nt: u32, buf: &mut [u8]) -> Result<usize, Errno> {
-    let mut iov = libc::iovec {
-        iov_base: buf.as_mut_ptr() as *mut libc::c_void,
-        iov_len: buf.len(),
-    };
-    let req = if get {
-        libc::PTRACE_GETREGSET
-    } else {
-        libc::PTRACE_SETREGSET
-    };
-    let rc = unsafe { libc::ptrace(req, tid, nt as usize, &mut iov as *mut libc::iovec) };
-    if rc != 0 {
-        return Err(Errno::new(
-            std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO),
-        ));
+/// Regsets snapshotted at every park, beside the regs
+/// snapshot: the FP/XSTATE sets guest tracers read through
+/// GETREGSET. NT_PRSTATUS stays on the regs snapshot.
+#[cfg(target_arch = "x86_64")]
+pub const SNAPSHOT_REGSETS: &[u32] = &[2, 0x201, 0x202];
+#[cfg(target_arch = "aarch64")]
+pub const SNAPSHOT_REGSETS: &[u32] = &[2, 0x402];
+
+/// Kernel regset element size for `nt` (arch regset `size`
+/// field): ptrace_regset EINVALs a length that is not a
+/// multiple of it, and an unknown type.
+pub fn regset_elem_size(nt: u32) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        match nt {
+            // NT_PRFPREG, NT_386_IOPERM, NT_X86_XSTATE,
+            // NT_X86_SHSTK: all 8-byte elements.
+            2 | 0x201 | 0x202 | 0x204 => Some(8),
+            _ => None,
+        }
     }
-    Ok(iov.iov_len)
+    #[cfg(target_arch = "aarch64")]
+    {
+        match nt {
+            // NT_FPREGSET, NT_ARM_SVE: 16-byte elements.
+            2 | 0x402 => Some(16),
+            _ => None,
+        }
+    }
+}
+
+/// Kernel ptrace_regset length rule for a snapshot serve:
+/// EINVAL on an unknown type or a non-multiple length, else
+/// min(guest length, regset total), written back.
+pub fn regset_serve_len(nt: u32, guest_len: usize, regset_total: usize) -> Result<usize, Errno> {
+    let elem = regset_elem_size(nt).ok_or(Errno::EINVAL)?;
+    if guest_len % elem != 0 {
+        return Err(Errno::EINVAL);
+    }
+    Ok(regset_copy_len(guest_len, regset_total))
+}
+
+/// The snapshot bytes for `nt` at the tracee's current stop.
+/// Absent (backend cannot read regsets) is ESRCH: the honest
+/// error host passthrough used to produce, never fabricated
+/// register content.
+pub fn get_regset_snapshot(tracer_tgid: i32, tid: i32, nt: u32) -> Result<Vec<u8>, Errno> {
+    let mut reg = VTRACE.lock().unwrap();
+    let t = owned_stopped(&mut reg, tracer_tgid, tid)?;
+    t.regsets
+        .iter()
+        .find(|(n, _)| *n == nt)
+        .map(|(_, bytes)| bytes.clone())
+        .ok_or(Errno::ESRCH)
+}
+
+/// Records a SETREGSET write for the tracee's next resume:
+/// last write per NT type wins, applied exactly once by
+/// take_regset_writes. Returns the kernel write-back length.
+pub fn set_regset_pending(
+    tracer_tgid: i32,
+    tid: i32,
+    nt: u32,
+    bytes: Vec<u8>,
+) -> Result<usize, Errno> {
+    // NT_386_IOPERM has no kernel .set: copy_regset_from_user
+    // answers EIO.
+    if nt == 0x201 {
+        return Err(Errno::EIO);
+    }
+    let mut reg = VTRACE.lock().unwrap();
+    let t = owned_stopped(&mut reg, tracer_tgid, tid)?;
+    let total = t
+        .regsets
+        .iter()
+        .find(|(n, _)| *n == nt)
+        .map(|(_, b)| b.len())
+        .ok_or(Errno::ESRCH)?;
+    let len = regset_serve_len(nt, bytes.len(), total)?;
+    let mut bytes = bytes;
+    bytes.truncate(len);
+    if let Some(slot) = t.pending_regsets.iter_mut().find(|(n, _)| *n == nt) {
+        slot.1 = bytes;
+    } else {
+        t.pending_regsets.push((nt, bytes));
+    }
+    Ok(len)
+}
+
+/// Drains pending SETREGSET writes for the tracee's resume.
+pub fn take_regset_writes(tid: i32) -> Vec<(u32, Vec<u8>)> {
+    let mut reg = VTRACE.lock().unwrap();
+    match reg.tracees.get_mut(&tid) {
+        Some(t) => std::mem::take(&mut t.pending_regsets),
+        None => Vec::new(),
+    }
 }
 
 /// Kernel ptrace_regset length rule: the copied length is
@@ -1333,6 +1418,38 @@ mod tests {
         }
         let info = get_syscall_info(tracer, child).unwrap();
         assert_eq!(info.op, 0);
+        VTRACE.lock().unwrap().tracees.remove(&child);
+    }
+
+    #[test]
+    fn regset_serve_truncates_and_einval() {
+        // Kernel ptrace_regset: truncate to the regset total,
+        // EINVAL on a non-multiple length or unknown type.
+        assert_eq!(regset_serve_len(0x202, 4000, 2696), Ok(2696));
+        assert_eq!(regset_serve_len(0x202, 100, 2696), Err(Errno::EINVAL));
+        assert_eq!(regset_serve_len(0x202, 104, 2696), Ok(104));
+        assert_eq!(regset_serve_len(0x9999, 8, 8), Err(Errno::EINVAL));
+    }
+
+    #[test]
+    fn regset_pending_last_wins_once() {
+        let tracer = 424242;
+        let child = 424243;
+        {
+            let mut reg = VTRACE.lock().unwrap();
+            let mut t = VTracee::new(tracer, tracer);
+            t.stop = Some(VStop { sig: libc::SIGTRAP, event: 0, signal_stop: false });
+            t.regsets = vec![(0x202, vec![0u8; 64])];
+            reg.tracees.insert(child, t);
+        }
+        assert_eq!(set_regset_pending(tracer, child, 0x202, vec![1u8; 64]), Ok(64));
+        assert_eq!(set_regset_pending(tracer, child, 0x202, vec![2u8; 64]), Ok(64));
+        let writes = take_regset_writes(child);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].1, vec![2u8; 64]);
+        assert!(take_regset_writes(child).is_empty());
+        assert_eq!(get_regset_snapshot(tracer, child, 0x202).unwrap().len(), 64);
+        assert_eq!(get_regset_snapshot(tracer, child, 2), Err(Errno::ESRCH));
         VTRACE.lock().unwrap().tracees.remove(&child);
     }
 
