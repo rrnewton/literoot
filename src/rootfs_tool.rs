@@ -2698,6 +2698,13 @@ impl Tool for RootfsTool {
         // A tracer that sets orig_rax=-1 at the entry stop
         // skips the syscall; rax is its return value.
         let mut vt_skip: Option<i64> = None;
+        // A SIGSTOP owed to this tracee (ATTACH, INTERRUPT,
+        // or another task's kill): park before dispatch.
+        // Reverie suppresses SIGSTOP delivery, so vtrace
+        // synthesizes the stop here.
+        if crate::vtrace::is_traced(vt_tid) && crate::vtrace::take_pending_stop(vt_tid) {
+            self.vtrace_park_sigstop(guest).await;
+        }
         let mut vt_syscall_stop = crate::vtrace::is_traced(vt_tid)
             && crate::vtrace::resume_mode(vt_tid) == Some(crate::vtrace::Resume::Syscall);
         if vt_syscall_stop {
@@ -4117,7 +4124,7 @@ impl RootfsTool {
                             raw_args.arg3 as u64,
                         )?;
                         if needs_stop {
-                            unsafe { libc::kill(target, libc::SIGSTOP) };
+                            crate::vtrace::set_pending_stop(target);
                         }
                         Ok(0)
                     }
@@ -4349,7 +4356,7 @@ impl RootfsTool {
                     x if x == 0x4207 => {
                         // PTRACE_INTERRUPT.
                         crate::vtrace::set_interrupt(self_tgid, target)?;
-                        unsafe { libc::kill(target, libc::SIGSTOP) };
+                        crate::vtrace::set_pending_stop(target);
                         Ok(0)
                     }
                     _ => {
@@ -4389,6 +4396,22 @@ impl RootfsTool {
                 if swallow_self_stop {
                     note_guest_refusal(GuestKind::SelfStop);
                     Ok(0)
+                } else if k.sig() == libc::SIGSTOP {
+                    // Reverie suppresses SIGSTOP delivery: a
+                    // traced target's stop is synthesized here
+                    // (self: park now; other: at its next
+                    // dispatch).
+                    let target_tid = if k.pid() > 0 { k.pid() } else { guest.tid().as_raw() };
+                    if crate::vtrace::is_traced(target_tid) {
+                        if target_tid == guest.tid().as_raw() {
+                            self.vtrace_park_sigstop(guest).await;
+                        } else {
+                            crate::vtrace::set_pending_stop(target_tid);
+                        }
+                        Ok(0)
+                    } else {
+                        Ok(guest.inject(k).await?)
+                    }
                 } else {
                     Ok(guest.inject(k).await?)
                 }
@@ -5334,6 +5357,35 @@ impl RootfsTool {
         }
     }
 
+    /// Park the calling tracee in a SIGSTOP stop (or
+    /// PTRACE_EVENT_STOP for a pending INTERRUPT), looping
+    /// while the tracer resumes it with SIGSTOP.
+    async fn vtrace_park_sigstop<T: Guest<Self>>(&self, guest: &mut T) {
+        let tid = guest.tid().as_raw();
+        loop {
+            let stop = if crate::vtrace::take_interrupt(tid) {
+                crate::vtrace::VStop { sig: libc::SIGTRAP, event: crate::vtrace::EVENT_STOP }
+            } else {
+                crate::vtrace::VStop { sig: libc::SIGSTOP, event: 0 }
+            };
+            let regs = guest.regs().await;
+            let mut info = [0u8; 128];
+            info[0..4].copy_from_slice(&libc::SIGSTOP.to_ne_bytes());
+            let out = crate::vtrace::park(tid, stop, regs, None, Some(info), 0).await;
+            if let Some(mut r) = crate::vtrace::take_regs(tid) {
+                if out.mode == crate::vtrace::Resume::Step {
+                    crate::vtrace::set_step_flag(&mut r);
+                }
+                let _ = guest.set_regs(r).await;
+            }
+            if out.sig == libc::SIGSTOP {
+                continue;
+            }
+            crate::vtrace::deliver_resume_signal(tid, out.sig);
+            return;
+        }
+    }
+
     /// wait4 for a virtual tracer: virtual reports first, then
     /// a WNOHANG kernel probe for real-child events, polling
     /// while the guest asked to block. Guests with no virtual
@@ -5343,9 +5395,6 @@ impl RootfsTool {
         guest: &mut T,
         w: reverie::syscalls::Wait4,
     ) -> Result<i64, Error> {
-        if !crate::vtrace::has_tracees(guest.pid().as_raw()) {
-            return guest.inject(w).await.map_err(Error::from);
-        }
         let opts = w.options();
         // Ptrace stops are reported to the tracer regardless
         // of WUNTRACED (that flag gates job-control stops
@@ -5379,7 +5428,15 @@ impl RootfsTool {
             // not the tracer's answer.
             let r = match guest.inject(probe).await {
                 Ok(r) => r,
-                Err(reverie::syscalls::Errno::ECHILD) => 0,
+                Err(reverie::syscalls::Errno::ECHILD) => {
+                    // No real children: ECHILD stands unless a
+                    // virtual tracee may still report.
+                    if crate::vtrace::has_tracees(guest.pid().as_raw()) {
+                        0
+                    } else {
+                        return Err(reverie::syscalls::Errno::ECHILD.into());
+                    }
+                }
                 Err(e) => return Err(e.into()),
             };
             if r > 0 {
@@ -5388,12 +5445,7 @@ impl RootfsTool {
             if opts.contains(reverie::syscalls::WaitPidFlag::WNOHANG) {
                 return Ok(0);
             }
-            if crate::vtrace::has_tracees(guest.pid().as_raw()) {
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-            } else {
-                // No virtual tracees left: block in the kernel.
-                return guest.inject(w).await.map_err(Error::from);
-            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     }
 
@@ -5404,9 +5456,6 @@ impl RootfsTool {
         guest: &mut T,
         w: reverie::syscalls::Waitid,
     ) -> Result<i64, Error> {
-        if !crate::vtrace::has_tracees(guest.pid().as_raw()) {
-            return guest.inject(w).await.map_err(Error::from);
-        }
         let spec = match w.which() {
             0 => -1,      // P_ALL
             1 => w.pid(), // P_PID
@@ -5455,7 +5504,13 @@ impl RootfsTool {
             let probe = w.with_options(w.options() | libc::WNOHANG);
             let r = match guest.inject(probe).await {
                 Ok(r) => r,
-                Err(reverie::syscalls::Errno::ECHILD) => -1,
+                Err(reverie::syscalls::Errno::ECHILD) => {
+                    if crate::vtrace::has_tracees(guest.pid().as_raw()) {
+                        -1
+                    } else {
+                        return Err(reverie::syscalls::Errno::ECHILD.into());
+                    }
+                }
                 Err(e) => return Err(e.into()),
             };
             if r == 0 {

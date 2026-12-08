@@ -101,6 +101,10 @@ pub struct VTracee {
     pub exited: Option<i32>,
     pub seized: bool,
     pub interrupt_pending: bool,
+    /// A SIGSTOP stop is owed (ATTACH, INTERRUPT, or a kill
+    /// from another task): Reverie suppresses SIGSTOP
+    /// delivery, so the tracee parks at its next dispatch.
+    pub pending_stop: bool,
     /// DETACH requested: the entry dies when the parked
     /// tracee acknowledges the resume, so the detach signal
     /// is not lost.
@@ -126,6 +130,7 @@ impl VTracee {
             exited: None,
             seized: false,
             interrupt_pending: false,
+            pending_stop: false,
             detached: false,
         }
     }
@@ -575,6 +580,24 @@ pub fn resume_mode(tid: i32) -> Option<Resume> {
 
 pub fn options_of(tid: i32) -> u64 {
     VTRACE.lock().unwrap().tracees.get(&tid).map(|t| t.options).unwrap_or(0)
+}
+
+pub fn set_pending_stop(tid: i32) {
+    if let Some(t) = VTRACE.lock().unwrap().tracees.get_mut(&tid) {
+        t.pending_stop = true;
+    }
+    wake_all();
+}
+
+pub fn take_pending_stop(tid: i32) -> bool {
+    let mut reg = VTRACE.lock().unwrap();
+    match reg.tracees.get_mut(&tid) {
+        Some(t) if t.pending_stop => {
+            t.pending_stop = false;
+            true
+        }
+        _ => false,
+    }
 }
 
 pub fn take_interrupt(tid: i32) -> bool {
