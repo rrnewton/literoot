@@ -5309,7 +5309,14 @@ impl RootfsTool {
                 reverie::syscalls::WaitPidFlag::WNOHANG
                     | (opts & !reverie::syscalls::WaitPidFlag::WUNTRACED),
             );
-            let r = guest.inject(probe).await?;
+            // A non-child tracee (ATTACH) makes the kernel
+            // probe answer ECHILD; that is "no real event",
+            // not the tracer's answer.
+            let r = match guest.inject(probe).await {
+                Ok(r) => r,
+                Err(reverie::syscalls::Errno::ECHILD) => 0,
+                Err(e) => return Err(e.into()),
+            };
             if r > 0 {
                 return Ok(r);
             }
@@ -5381,7 +5388,11 @@ impl RootfsTool {
                 return Ok(0);
             }
             let probe = w.with_options(w.options() | libc::WNOHANG);
-            let r = guest.inject(probe).await?;
+            let r = match guest.inject(probe).await {
+                Ok(r) => r,
+                Err(reverie::syscalls::Errno::ECHILD) => -1,
+                Err(e) => return Err(e.into()),
+            };
             if r == 0 {
                 // A real event landed in guest memory already.
                 return Ok(0);
