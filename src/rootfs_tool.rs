@@ -7761,10 +7761,23 @@ impl RootfsTool {
             _ => None,
         };
         let guest_bytes = match link_of {
-            // The guest root, "/", for every guest process (before this
-            // change the caller's own answered the host rootfs path, and a
-            // row's the kernel's "/").
-            Some((MagicKind::Root, _)) => b"/".to_vec(),
+            // The guest root's host path, for every guest process:
+            // proot answers readlink /proc/self/root with the rootfs
+            // path (test-proc-self-root-readlink greps for
+            // realpath(rootfs)); the kernel's "/" is the host root,
+            // which no guest process has. A chroot override is the
+            // current root.
+            Some((MagicKind::Root, _)) => {
+                let root = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .root_override
+                    .clone()
+                    .unwrap_or_else(|| cfg.rootfs.clone());
+                let root = std::fs::canonicalize(&root).unwrap_or(root);
+                root.as_os_str().as_bytes().to_vec()
+            }
             Some((MagicKind::Exe, pid)) if pid == own => {
                 let raw = self.exe_guest(guest);
                 if self.state.lock().unwrap().exe_host {
