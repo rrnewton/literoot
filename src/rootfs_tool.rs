@@ -5731,17 +5731,7 @@ impl RootfsTool {
                     // uid@20 status@24. Raw bytes; the libc
                     // accessors are getters only.
                     let st = rep.status;
-                    let (code, status) = if rep.exited {
-                        if libc::WIFEXITED(st) {
-                            (libc::CLD_EXITED, libc::WEXITSTATUS(st))
-                        } else {
-                            (libc::CLD_KILLED, libc::WTERMSIG(st))
-                        }
-                    } else {
-                        // Virtual reports are ptrace stops:
-                        // CLD_TRAPPED, not CLD_STOPPED.
-                        (libc::CLD_TRAPPED, libc::WSTOPSIG(st))
-                    };
+                    let (code, status) = (rep.cld_code, rep.cld_status);
                     let mut buf = [0u8; 128];
                     buf[0..4].copy_from_slice(&libc::SIGCHLD.to_ne_bytes());
                     buf[8..12].copy_from_slice(&code.to_ne_bytes());
