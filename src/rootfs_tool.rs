@@ -2174,7 +2174,7 @@ impl Tool for RootfsTool {
                 0,
             )
             .await;
-            self.apply_pending_regsets(guest, guest.tid().await;
+            self.apply_pending_regsets(guest, guest.tid().as_raw()).await;
             if let Some(mut r) = crate::vtrace::take_regs(guest.tid().as_raw()) {
                 if out.mode == crate::vtrace::Resume::Step {
                     crate::vtrace::set_step_flag(&mut r);
@@ -2505,7 +2505,7 @@ impl Tool for RootfsTool {
                 old_vpid as u64,
             )
             .await;
-            self.apply_pending_regsets(guest, guest.tid().await;
+            self.apply_pending_regsets(guest, guest.tid().as_raw()).await;
             if let Some(mut r) = crate::vtrace::take_regs(guest.tid().as_raw()) {
                 if out.mode == crate::vtrace::Resume::Step {
                     crate::vtrace::set_step_flag(&mut r);
@@ -2554,7 +2554,7 @@ impl Tool for RootfsTool {
                     2,
                 )
                 .await;
-                self.apply_pending_regsets(guest, guest.tid().await;
+                self.apply_pending_regsets(guest, guest.tid().as_raw()).await;
                 if let Some(mut r) = crate::vtrace::take_regs(guest.tid().as_raw()) {
                     if out.mode == crate::vtrace::Resume::Step {
                         crate::vtrace::set_step_flag(&mut r);
