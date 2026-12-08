@@ -322,6 +322,7 @@ pub fn resume(
     mode: Resume,
     sig: i32,
 ) -> Result<Arc<Notify>, Errno> {
+    crate::debug_log::line(tid, &format!("resume mode={mode:?} sig={sig}"));
     let notify = {
         let mut reg = VTRACE.lock().unwrap();
         let t = owned_mut_raw(&mut reg, tracer_tgid, tid)?;
@@ -388,6 +389,10 @@ pub async fn park(
     event_msg: u64,
 ) -> ParkOutcome {
     clear_step_flag(&mut regs);
+    crate::debug_log::line(
+        tid,
+        &format!("park sig={} event={}", stop.sig, stop.event),
+    );
     let notify = {
         let mut reg = VTRACE.lock().unwrap();
         let Some(t) = reg.tracees.get_mut(&tid) else {

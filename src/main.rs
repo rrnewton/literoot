@@ -11,6 +11,7 @@
 mod arch;
 #[cfg(feature = "tool")]
 mod dead_base;
+mod debug_log;
 #[cfg(feature = "tool")]
 mod exec_stage;
 #[cfg(feature = "tool")]

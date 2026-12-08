@@ -2665,6 +2665,10 @@ impl Tool for RootfsTool {
         if std::env::var_os("LITEROOT_DEBUG").is_some() {
             eprintln!("literoot-tool: syscall {:?}", syscall.number());
         }
+        crate::debug_log::line(
+            guest.tid().as_raw(),
+            &format!("syscall {:?}", syscall.number()),
+        );
         // Seed pid->exe for /proc/<pid>/exe of the initial
         // program (its own Tool may never call exe_guest).
         {
