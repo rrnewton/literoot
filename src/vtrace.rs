@@ -902,10 +902,17 @@ pub struct WaitReport {
 /// suite), < -1 pgid (same). `wall`: include clone children
 /// (all virtual tracees are treated as waitable children of
 /// their tracer; non-child ATTACH tracees need __WALL).
+/// Per-kind wait gating, kernel-exact per syscall:
+/// wait4 reports exits and ptrace stops unconditionally
+/// and job stops only with WUNTRACED; waitid reports
+/// exits only with WEXITED and stops (ptrace and job)
+/// only with WSTOPPED; continued only with WCONTINUED.
 pub fn find_report(
     tracer_tgid: i32,
     spec_pid: i32,
-    want_stopped: bool,
+    want_exited: bool,
+    want_ptrace_stop: bool,
+    want_jobstop: bool,
     want_continued: bool,
     wall: bool,
 ) -> Option<WaitReport> {
@@ -917,7 +924,8 @@ pub fn find_report(
         if spec_pid > 0 && *tid != spec_pid {
             continue;
         }
-        if let Some(raw) = t.exited {
+        if want_exited {
+            if let Some(raw) = t.exited {
             let (cld_code, cld_status) = if raw & 0x7f == 0 {
                 (libc::CLD_EXITED, (raw >> 8) & 0xff)
             } else if raw & 0x80 != 0 {
@@ -926,12 +934,9 @@ pub fn find_report(
                 (libc::CLD_KILLED, raw & 0x7f)
             };
             return Some(WaitReport { tid: *tid, status: raw, exited: true, cld_code, cld_status });
+            }
         }
-        // Ptrace stops report regardless of WUNTRACED; the
-        // want_stopped parameter is retained for call-site
-        // clarity but does not gate virtual stops.
-        let _ = want_stopped;
-        if !t.reported {
+        if want_ptrace_stop && !t.reported {
             if let Some(stop) = t.stop {
                 let status = ((stop.event as i32) << 16) | (stop.sig << 8) | 0x7f;
                 return Some(WaitReport {
@@ -952,7 +957,7 @@ pub fn find_report(
         (spec_pid <= 0 || tid == spec_pid)
             && reg.ppids.get(&tid).copied() == Some(tracer_tgid)
     };
-    if want_stopped {
+    if want_jobstop {
         let jobstop = JOBSTOP.lock().unwrap();
         for (tid, reported) in jobstop.iter() {
             if !reported && spec_match(*tid) {
@@ -1169,16 +1174,16 @@ mod tests {
         note_thread_start(child, parent);
         jobstop_add(child);
         // Without WUNTRACED: no job-stop report.
-        assert!(find_report(parent, -1, false, false, true).is_none());
+        assert!(find_report(parent, -1, true, true, false, false, true).is_none());
         // With WUNTRACED: (SIGSTOP<<8)|0x7f, CLD_STOPPED.
-        let rep = find_report(parent, -1, true, false, true).unwrap();
+        let rep = find_report(parent, -1, true, true, true, false, true).unwrap();
         assert_eq!(rep.tid, child);
         assert_eq!(rep.status, (libc::SIGSTOP << 8) | 0x7f);
         assert_eq!(rep.cld_code, libc::CLD_STOPPED);
         // WNOWAIT peek: still reportable before consume.
-        assert!(find_report(parent, -1, true, false, true).is_some());
+        assert!(find_report(parent, -1, true, true, true, false, true).is_some());
         consume_report(child, false, libc::CLD_STOPPED);
-        assert!(find_report(parent, -1, true, false, true).is_none());
+        assert!(find_report(parent, -1, true, true, true, false, true).is_none());
         jobstop_clear(child);
     }
 
@@ -1318,7 +1323,7 @@ mod tests {
             t.stop = Some(VStop { sig: libc::SIGTRAP, event: EVENT_EXEC, signal_stop: false });
             reg.tracees.insert(tid, t);
         }
-        let rep = find_report(tracer, -1, false, false, false);
+        let rep = find_report(tracer, -1, true, true, false, false, false);
         {
             let mut reg = VTRACE.lock().unwrap();
             reg.tracees.remove(&tid);

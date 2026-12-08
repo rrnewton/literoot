@@ -5702,15 +5702,15 @@ impl RootfsTool {
         w: reverie::syscalls::Wait4,
     ) -> Result<i64, Error> {
         let opts = w.options();
-        // Ptrace stops are reported to the tracer regardless
-        // of WUNTRACED (that flag gates job-control stops
-        // only); a waitpid(-1, 0) must still see them.
-        let want_stopped = true;
         loop {
+            // wait4: exits and ptrace stops report
+            // unconditionally; WUNTRACED gates job stops.
             if let Some(rep) = crate::vtrace::find_report(
                 guest.pid().as_raw(),
                 w.pid(),
-                want_stopped,
+                true,
+                true,
+                opts.contains(reverie::syscalls::WaitPidFlag::WUNTRACED),
                 opts.contains(reverie::syscalls::WaitPidFlag::WCONTINUED),
                 opts.bits() & libc::__WALL != 0,
             ) {
@@ -5769,10 +5769,14 @@ impl RootfsTool {
             _ => w.pid(),
         };
         loop {
+            // waitid: exits only with WEXITED, stops only
+            // with WSTOPPED, continued only WCONTINUED.
             if let Some(rep) = crate::vtrace::find_report(
                 guest.pid().as_raw(),
                 spec,
-                true, // ptrace stops report without WUNTRACED
+                w.options() & libc::WEXITED != 0,
+                w.options() & libc::WSTOPPED != 0,
+                w.options() & libc::WSTOPPED != 0,
                 w.options() & libc::WCONTINUED != 0,
                 w.options() & libc::__WALL != 0,
             ) {
@@ -5815,8 +5819,31 @@ impl RootfsTool {
                 Err(e) => return Err(e.into()),
             };
             if r == 0 {
-                // A real event landed in guest memory already.
-                return Ok(0);
+                // Host waitid returns 0 both for an event
+                // and for WNOHANG with no event; si_pid==0
+                // in the guest siginfo tells them apart. A
+                // blocking waitid must never return the
+                // no-event result (inner Reverie panics on
+                // it: "blocking waitid returned no status").
+                let si_pid = match w.info() {
+                    Some(ptr) => {
+                        let p = reverie::syscalls::AddrMut::from_ptr(
+                            (ptr.as_raw() + 16) as *mut i32,
+                        )
+                        .ok_or(Errno::EFAULT)?;
+                        guest.memory().read_value(p).map_err(Error::from)?
+                    }
+                    None => 0,
+                };
+                if si_pid != 0 {
+                    // A real event landed in guest memory.
+                    return Ok(0);
+                }
+                if w.options() & libc::WNOHANG != 0 {
+                    return Ok(0);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                continue;
             }
             if w.options() & libc::WNOHANG != 0 {
                 return Ok(0);
