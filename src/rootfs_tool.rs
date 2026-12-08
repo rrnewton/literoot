@@ -2489,7 +2489,19 @@ impl Tool for RootfsTool {
                 guest.tid().as_raw(),
                 crate::vtrace::VStop { sig: libc::SIGTRAP, event, signal_stop: false },
                 regs,
-                None,
+                // The exec stop completes the execve syscall:
+                // report EXIT info (ret 0) so a tracer
+                // finishing the syscall at this stop reads
+                // the result here (strace completes execve
+                // only at the next entry stop otherwise,
+                // reading the entry rax=-ENOSYS).
+                Some(crate::vtrace::SyscallInfo {
+                    op: 2,
+                    nr: reverie::syscalls::Sysno::execve as i64,
+                    args: [0; 6],
+                    ret: 0,
+                    is_error: false,
+                }),
                 None,
                 old_vpid as u64,
             )
