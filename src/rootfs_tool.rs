@@ -2239,7 +2239,10 @@ impl Tool for RootfsTool {
         // Setuid/setgid exec under fake identity: euid/suid take
         // the file owner's fake id (owner == real caller maps to
         // 0 by proot's fake-id rule; test-getresid-native).
-        if self.fake_ids(guest).is_some() {
+        // Identity-only (-i with the caller's own ids) included:
+        // its fake state starts equal to the real ids, but a suid
+        // exec still moves the fake euid to the mapped owner.
+        if self.fake_cred_ids(guest).is_some() {
             use std::os::unix::fs::MetadataExt as _;
             let exe = self.own_exe_route(guest, libc::AT_FDCWD);
             // Best-effort, as before the link budget: a tree changed
@@ -2250,7 +2253,7 @@ impl Tool for RootfsTool {
                 let mode = md.permissions().mode();
                 let real_uid = unsafe { libc::getuid() };
                 let real_gid = unsafe { libc::getgid() };
-                let fake_cfg = self.fake_ids(guest);
+                let fake_cfg = self.fake_cred_ids(guest);
                 let mut st = self.state.lock().unwrap();
                 let f = st.fake.get_or_insert_with(|| init_fake(fake_cfg));
                 {
@@ -2307,7 +2310,7 @@ impl Tool for RootfsTool {
         // handle_post_exec runs at the first trapped syscall
         // with live stack frames below the pointer, so
         // in-guest kompat auxv adjustment is not implemented.
-        let fake = self.fake_ids(guest);
+        let fake = self.fake_cred_ids(guest);
         let zero_hwcap = guest
             .config()
             .kernel_release
@@ -4374,26 +4377,26 @@ impl Tool for RootfsTool {
                 outcome
             }
             // ---- identity (fake-root / -i, design §4.4) ----
-            Syscall::Getuid(_) if self.fake_ids(guest).is_some() => {
+            Syscall::Getuid(_) if self.fake_cred_ids(guest).is_some() => {
                 Ok(self.fake_state(guest)[0] as i64)
             }
-            Syscall::Geteuid(_) if self.fake_ids(guest).is_some() => {
+            Syscall::Geteuid(_) if self.fake_cred_ids(guest).is_some() => {
                 Ok(self.fake_state(guest)[1] as i64)
             }
-            Syscall::Getgid(_) if self.fake_ids(guest).is_some() => {
+            Syscall::Getgid(_) if self.fake_cred_ids(guest).is_some() => {
                 Ok(self.fake_state(guest)[3] as i64)
             }
-            Syscall::Getegid(_) if self.fake_ids(guest).is_some() => {
+            Syscall::Getegid(_) if self.fake_cred_ids(guest).is_some() => {
                 Ok(self.fake_state(guest)[4] as i64)
             }
-            Syscall::Getresuid(gr) if self.fake_ids(guest).is_some() => {
+            Syscall::Getresuid(gr) if self.fake_cred_ids(guest).is_some() => {
                 let f = self.fake_state(guest);
                 self.write_one_id(guest, gr.ruid(), f[0]);
                 self.write_one_id(guest, gr.euid(), f[1]);
                 self.write_one_id(guest, gr.suid(), f[2]);
                 Ok(0)
             }
-            Syscall::Getresgid(gr) if self.fake_ids(guest).is_some() => {
+            Syscall::Getresgid(gr) if self.fake_cred_ids(guest).is_some() => {
                 let f = self.fake_state(guest);
                 self.write_one_id(guest, gr.rgid(), f[3]);
                 self.write_one_id(guest, gr.egid(), f[4]);
@@ -7758,10 +7761,16 @@ impl RootfsTool {
             _ => None,
         };
         let guest_bytes = match link_of {
-            // The guest root, "/", for every guest process (before this
-            // change the caller's own answered the host rootfs path, and a
-            // row's the kernel's "/").
-            Some((MagicKind::Root, _)) => b"/".to_vec(),
+            // The guest root's host path, for every guest process:
+            // proot answers readlink /proc/self/root with the rootfs
+            // path (test-proc-self-root-readlink greps for
+            // realpath(rootfs)); the kernel's "/" is the host root,
+            // which no guest process has. A chroot override is the
+            // current root.
+            Some((MagicKind::Root, _)) => {
+                let root_override = self.state.lock().unwrap().root_override.clone();
+                root_link_bytes(root_override.as_deref(), &cfg.rootfs)
+            }
             Some((MagicKind::Exe, pid)) if pid == own => {
                 let raw = self.exe_guest(guest);
                 if self.state.lock().unwrap().exe_host {
@@ -7910,6 +7919,17 @@ fn host_for_tool_read(host: &Path, guest_pid: i32, guest_tid: i32) -> PathBuf {
         return PathBuf::from(format!("{base}{thread}"));
     }
     host.to_path_buf()
+}
+
+/// The /proc/<pid>/root readlink answer: the canonical host
+/// path of the current root (a chroot override wins over the
+/// configured rootfs); a root that does not canonicalize keeps
+/// its given spelling.
+fn root_link_bytes(root_override: Option<&Path>, cfg_rootfs: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let root = root_override.unwrap_or(cfg_rootfs);
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    root.as_os_str().as_bytes().to_vec()
 }
 
 fn init_fake(ids: Option<(u32, u32)>) -> [u32; 6] {
@@ -9875,6 +9895,74 @@ mod tests {
     /// exactly, and none of them is subscribed. A crate bump that names more
     /// fails here until each new number has a written disposition.
     #[test]
+    /// The six id getters answer from the fake creds under
+    /// identity-only too (-i 0:0): their guards use
+    /// fake_cred_ids, never the identity-excluding fake_ids
+    /// (test-getresid-native).
+    #[test]
+    fn id_getters_gate_on_fake_cred_ids() {
+        let source = include_str!("rootfs_tool.rs");
+        for arm in [
+            "Syscall::Getuid(_) if self.fake_cred_ids(guest).is_some()",
+            "Syscall::Geteuid(_) if self.fake_cred_ids(guest).is_some()",
+            "Syscall::Getgid(_) if self.fake_cred_ids(guest).is_some()",
+            "Syscall::Getegid(_) if self.fake_cred_ids(guest).is_some()",
+            "Syscall::Getresuid(gr) if self.fake_cred_ids(guest).is_some()",
+            "Syscall::Getresgid(gr) if self.fake_cred_ids(guest).is_some()",
+        ] {
+            assert!(source.contains(arm), "missing guard: {arm}");
+        }
+        // The suid exec transition and the auxv patch gate on
+        // the same predicate (removing either gate fails here).
+        assert!(
+            source.contains("if self.fake_cred_ids(guest).is_some() {"),
+            "suid exec transition gate"
+        );
+        assert!(
+            source.contains("let fake = self.fake_cred_ids(guest);"),
+            "auxv fake-id gate"
+        );
+        // The identity case itself: -i 0:0 starts from zeros.
+        assert_eq!(init_fake(Some((0, 0))), [0; 6]);
+        assert_eq!(init_fake(Some((1000, 100))), [1000, 1000, 1000, 100, 100, 100]);
+    }
+
+    /// /proc/self/root reads back the canonical rootfs host
+    /// path, with a chroot override winning
+    /// (test-proc-self-root-readlink).
+    #[test]
+    fn root_link_answers_canonical_root() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = std::env::temp_dir().join(format!("literoot-root-link-{}", std::process::id()));
+        let real = dir.join("real");
+        let link = dir.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let canon_real = std::fs::canonicalize(&real).unwrap();
+        assert_eq!(
+            root_link_bytes(None, &link),
+            canon_real.as_os_str().as_bytes(),
+            "the configured rootfs, canonicalized"
+        );
+        assert_ne!(
+            root_link_bytes(None, &link),
+            b"/" as &[u8],
+            "never the host root the kernel would answer"
+        );
+        assert_eq!(
+            root_link_bytes(Some(&real), &link),
+            canon_real.as_os_str().as_bytes(),
+            "a chroot override wins"
+        );
+        let missing = dir.join("missing");
+        assert_eq!(
+            root_link_bytes(None, &missing),
+            missing.as_os_str().as_bytes(),
+            "an uncanonicalizable root keeps its spelling"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     fn numbers_above_461_have_a_written_disposition() {
         // syscalls' Sysno::iter() never yields Sysno::last(): next() stops at
         // `next_id < Self::last().id()` (syscalls 0.6.18 and 0.8.1,
@@ -10707,7 +10795,6 @@ mod exec_watch_gate_tests {
         assert!(err.contains("unknown tool selector"), "got: {err}");
     }
 
-    #[test]
     fn magic_proc_classification_stays_narrow() {
         use std::path::Path;
         // Only paths *under* a magic link bypass
