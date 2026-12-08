@@ -2692,6 +2692,16 @@ impl Tool for RootfsTool {
             guest.tid().as_raw(),
             &format!("syscall {:?}", syscall.number()),
         );
+        // Track the guest-visible real uid for CLD si_uid
+        // (fake real uid under identity translation).
+        crate::vtrace::note_uid(
+            guest.tid().as_raw(),
+            if self.fake_cred_ids(guest).is_some() {
+                self.fake_state(guest)[0]
+            } else {
+                unsafe { libc::getuid() }
+            },
+        );
         // Seed pid->exe for /proc/<pid>/exe of the initial
         // program (its own Tool may never call exe_guest).
         {
@@ -4480,6 +4490,12 @@ impl RootfsTool {
                 if sa.signum() == libc::SIGCHLD {
                     if let Some(act) = sa.action() {
                         let mut raw = [0u8; 16];
+                        // SAFETY: act is the guest's sigaction
+                        // pointer from its own syscall argument;
+                        // as_ptr only forms the address value,
+                        // and the read goes through checked
+                        // guest-memory read_exact, which faults
+                        // as EFAULT on unmapped pages.
                         let read_ok = reverie::syscalls::AddrMut::from_ptr(
                             unsafe { act.as_ptr() } as *mut u8,
                         )
@@ -5565,7 +5581,7 @@ impl RootfsTool {
     /// Host kill() alone would carry SI_USER.
     fn apply_cld_siginfo<T: Guest<Self>>(&self, guest: &mut T) {
         if let Some(n) = crate::vtrace::take_cld(guest.pid().as_raw()) {
-            let info = crate::vtrace::cld_siginfo(&n, unsafe { libc::getuid() });
+            let info = crate::vtrace::cld_siginfo(&n);
             let _ = guest.set_signal_info(info);
         }
     }
