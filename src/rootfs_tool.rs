@@ -2248,17 +2248,6 @@ impl Tool for RootfsTool {
         Ok(())
     }
 
-    /// If a CLD notification is queued for this guest
-    /// process, replace the SIGCHLD being delivered with
-    /// its kernel siginfo (CLD_TRAPPED/STOPPED/EXITED/...).
-    /// Host kill() alone would carry SI_USER.
-    fn apply_cld_siginfo<T: Guest<Self>>(&self, guest: &mut T) {
-        if let Some(n) = crate::vtrace::take_cld(guest.pid().as_raw()) {
-            let info = crate::vtrace::cld_siginfo(&n, unsafe { libc::getuid() });
-            let _ = guest.set_signal_info(info);
-        }
-    }
-
     async fn handle_signal_event<T: Guest<Self>>(
         &self,
         guest: &mut T,
@@ -2478,7 +2467,7 @@ impl Tool for RootfsTool {
             };
             let out = crate::vtrace::park(
                 guest.tid().as_raw(),
-                crate::vtrace::VStop { sig: libc::SIGTRAP, event },
+                crate::vtrace::VStop { sig: libc::SIGTRAP, event, signal_stop: false },
                 regs,
                 None,
                 None,
@@ -2758,7 +2747,7 @@ impl Tool for RootfsTool {
             };
             let out = crate::vtrace::park(
                 vt_tid,
-                crate::vtrace::VStop { sig, event: 0 },
+                crate::vtrace::VStop { sig, event: 0, signal_stop: false },
                 regs,
                 Some(crate::vtrace::SyscallInfo {
                     op: 0,
@@ -2888,7 +2877,7 @@ impl Tool for RootfsTool {
                 let regs = guest.regs().await;
                 let out = crate::vtrace::park(
                     vt_tid,
-                    crate::vtrace::VStop { sig: libc::SIGTRAP, event },
+                    crate::vtrace::VStop { sig: libc::SIGTRAP, event, signal_stop: false },
                     regs,
                     None,
                     None,
@@ -2940,7 +2929,7 @@ impl Tool for RootfsTool {
                 };
                 let out = crate::vtrace::park(
                     vt_tid,
-                    crate::vtrace::VStop { sig, event: 0 },
+                    crate::vtrace::VStop { sig, event: 0, signal_stop: false },
                     regs,
                     Some(crate::vtrace::SyscallInfo {
                         op: 1,
@@ -4463,7 +4452,7 @@ impl RootfsTool {
                     if let Some(act) = sa.action() {
                         let mut raw = [0u8; 16];
                         let read_ok = reverie::syscalls::AddrMut::from_ptr(
-                            act.as_ptr() as *mut u8,
+                            unsafe { act.as_ptr() } as *mut u8,
                         )
                         .map(|ptr| guest.memory().read_exact(ptr, &mut raw).is_ok())
                         .unwrap_or(false);
@@ -5541,6 +5530,17 @@ impl RootfsTool {
         }
     }
 
+    /// If a CLD notification is queued for this guest
+    /// process, replace the SIGCHLD being delivered with
+    /// its kernel siginfo (CLD_TRAPPED/STOPPED/EXITED/...).
+    /// Host kill() alone would carry SI_USER.
+    fn apply_cld_siginfo<T: Guest<Self>>(&self, guest: &mut T) {
+        if let Some(n) = crate::vtrace::take_cld(guest.pid().as_raw()) {
+            let info = crate::vtrace::cld_siginfo(&n, unsafe { libc::getuid() });
+            let _ = guest.set_signal_info(info);
+        }
+    }
+
     /// Park the calling tracee in a SIGSTOP stop (or
     /// PTRACE_EVENT_STOP for a pending INTERRUPT), looping
     /// while the tracer resumes it with SIGSTOP.
@@ -5645,7 +5645,7 @@ impl RootfsTool {
             // WUNTRACED stays: it gates job-control stops of
             // real children (virtual ptrace stops report
             // above regardless of it, as the kernel does).
-            let probe = w.with_options(probe_options(opts));
+            let probe = w.with_options(Self::probe_options(opts));
             // A non-child tracee (ATTACH) makes the kernel
             // probe answer ECHILD; that is "no real event",
             // not the tracer's answer.

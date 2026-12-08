@@ -142,7 +142,6 @@ impl VTracee {
     }
 }
 
-#[derive(Default)]
 /// One SIGCHLD notification for a tracer or real parent
 /// (kernel do_notify_parent_cldstop / do_notify_parent).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +159,7 @@ pub struct SigchldAction {
     pub nocldstop: bool,
 }
 
+#[derive(Default)]
 pub struct Registry {
     pub tracees: HashMap<i32, VTracee>,
     /// Pending SIGCHLD notifications per recipient tgid.
