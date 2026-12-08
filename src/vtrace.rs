@@ -29,6 +29,7 @@ pub const EVENT_EXEC: u32 = 4;
 pub const EVENT_VFORK_DONE: u32 = 5;
 pub const EVENT_EXIT: u32 = 6;
 pub const EVENT_SECCOMP: u32 = 7;
+pub const EVENT_STOP: u32 = 128;
 
 // PTRACE_O_* option bits (u64 mask in SETOPTIONS data).
 pub const O_TRACESYSGOOD: u64 = 0x1;
@@ -194,7 +195,11 @@ pub fn attach(
     tracer_tgid: i32,
     target: i32,
     seize: bool,
+    seize_options: u64,
 ) -> Result<bool, Errno> {
+    if seize && seize_options & !KNOWN_OPTIONS != 0 {
+        return Err(Errno::EINVAL);
+    }
     let mut reg = VTRACE.lock().unwrap();
     if !reg.known.contains(&target) {
         return Err(Errno::ESRCH);
@@ -207,6 +212,9 @@ pub fn attach(
     }
     let mut vt = VTracee::new(tracer_tgid, tracer_tid);
     vt.seized = seize;
+    if seize {
+        vt.options = seize_options;
+    }
     reg.tracees.insert(target, vt);
     drop(reg);
     wake_all();

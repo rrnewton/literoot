@@ -2249,9 +2249,14 @@ impl Tool for RootfsTool {
             let regs = guest.regs().await;
             let mut info = [0u8; 128];
             info[0..4].copy_from_slice(&raw.to_ne_bytes());
+            let stop = if raw == libc::SIGSTOP && crate::vtrace::take_interrupt(tid) {
+                crate::vtrace::VStop { sig: libc::SIGTRAP, event: crate::vtrace::EVENT_STOP }
+            } else {
+                crate::vtrace::VStop { sig: raw, event: 0 }
+            };
             let out = crate::vtrace::park(
                 tid,
-                crate::vtrace::VStop { sig: raw, event: 0 },
+                stop,
                 regs,
                 None,
                 Some(info),
@@ -2285,9 +2290,14 @@ impl Tool for RootfsTool {
             let regs = guest.regs().await;
             let mut info = [0u8; 128];
             info[0..4].copy_from_slice(&signal.to_ne_bytes());
+            let stop = if signal == libc::SIGSTOP && crate::vtrace::take_interrupt(tid) {
+                crate::vtrace::VStop { sig: libc::SIGTRAP, event: crate::vtrace::EVENT_STOP }
+            } else {
+                crate::vtrace::VStop { sig: signal, event: 0 }
+            };
             let out = crate::vtrace::park(
                 tid,
-                crate::vtrace::VStop { sig: signal, event: 0 },
+                stop,
                 regs,
                 None,
                 Some(info),
@@ -3930,7 +3940,13 @@ impl Tool for RootfsTool {
                             return Ok(guest.inject(syscall).await?);
                         }
                         let seize = x == 0x4206;
-                        let needs_stop = crate::vtrace::attach(self_tid, self_tgid, target, seize)?;
+                        let needs_stop = crate::vtrace::attach(
+                            self_tid,
+                            self_tgid,
+                            target,
+                            seize,
+                            raw_args.arg3 as u64,
+                        )?;
                         if needs_stop {
                             unsafe { libc::kill(target, libc::SIGSTOP) };
                         }
