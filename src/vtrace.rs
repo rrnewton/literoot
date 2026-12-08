@@ -143,8 +143,30 @@ impl VTracee {
 }
 
 #[derive(Default)]
+/// One SIGCHLD notification for a tracer or real parent
+/// (kernel do_notify_parent_cldstop / do_notify_parent).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CldNotify {
+    pub code: i32,
+    pub status: i32,
+    pub pid: i32,
+}
+
+/// A guest process's SIGCHLD disposition, for kernel
+/// generation suppression (SA_NOCLDSTOP / SIG_IGN).
+#[derive(Clone, Copy, Default)]
+pub struct SigchldAction {
+    pub ign: bool,
+    pub nocldstop: bool,
+}
+
 pub struct Registry {
     pub tracees: HashMap<i32, VTracee>,
+    /// Pending SIGCHLD notifications per recipient tgid.
+    pub cld_queue: HashMap<i32, std::collections::VecDeque<CldNotify>>,
+    pub sigchld_action: HashMap<i32, SigchldAction>,
+    /// Guest parent pid per tid (job-stop notifications).
+    pub ppids: HashMap<i32, i32>,
     /// Exits observed before any tracee entry existed (a
     /// fork child can run and exit before its parent's fork
     /// handler registers it): tid -> raw wait status.
@@ -173,6 +195,9 @@ pub fn jobstop_take_cont(tid: i32) -> bool {
 pub fn jobstop_cont(tid: i32) {
     if JOBSTOP.lock().unwrap().contains(&tid) {
         JOBCONT.lock().unwrap().insert(tid);
+        if let Some(ppid) = ppid_of(tid) {
+            queue_cld(ppid, libc::CLD_CONTINUED, libc::SIGCONT, tid);
+        }
     }
 }
 
@@ -208,6 +233,80 @@ pub static VT_WAKE: LazyLock<Notify> = LazyLock::new(Notify::new);
 
 fn wake_all() {
     VT_WAKE.notify_waiters();
+}
+
+/// Siginfo bytes for a CLD notification (kernel siginfo
+/// _sigchld layout: signo@0 errno@4 code@8 pid@16 uid@20
+/// status@24; utime/stime zero).
+pub fn cld_siginfo(n: &CldNotify, uid: u32) -> [u8; 128] {
+    let mut buf = [0u8; 128];
+    buf[0..4].copy_from_slice(&libc::SIGCHLD.to_ne_bytes());
+    buf[8..12].copy_from_slice(&n.code.to_ne_bytes());
+    buf[16..20].copy_from_slice(&n.pid.to_ne_bytes());
+    buf[20..24].copy_from_slice(&uid.to_ne_bytes());
+    buf[24..28].copy_from_slice(&n.status.to_ne_bytes());
+    buf
+}
+
+/// Kernel generation suppression: cldstop notifications
+/// (TRAPPED/STOPPED/CONTINUED) are suppressed by SIG_IGN
+/// or SA_NOCLDSTOP; exit notifications only by SIG_IGN
+/// (do_notify_parent_cldstop / do_notify_parent).
+pub fn cld_suppressed(action: SigchldAction, code: i32) -> bool {
+    if action.ign {
+        return true;
+    }
+    action.nocldstop
+        && matches!(code, libc::CLD_TRAPPED | libc::CLD_STOPPED | libc::CLD_CONTINUED)
+}
+
+/// Queue a SIGCHLD notification and wake the recipient
+/// with a host SIGCHLD (the siginfo is replaced from the
+/// queue at delivery; rt_sigqueueinfo cannot carry CLD_*
+/// codes to another process).
+pub fn queue_cld(recipient_tgid: i32, code: i32, status: i32, pid: i32) {
+    if recipient_tgid <= 0 {
+        return;
+    }
+    {
+        let mut reg = VTRACE.lock().unwrap();
+        let action = reg.sigchld_action.get(&recipient_tgid).copied().unwrap_or_default();
+        if cld_suppressed(action, code) {
+            return;
+        }
+        reg.cld_queue
+            .entry(recipient_tgid)
+            .or_default()
+            .push_back(CldNotify { code, status, pid });
+    }
+    unsafe { libc::kill(recipient_tgid, libc::SIGCHLD) };
+    wake_all();
+}
+
+pub fn take_cld(recipient_tgid: i32) -> Option<CldNotify> {
+    let mut reg = VTRACE.lock().unwrap();
+    let q = reg.cld_queue.get_mut(&recipient_tgid)?;
+    let n = q.pop_front();
+    if n.is_some() && !q.is_empty() {
+        // More notifications queued than host SIGCHLD
+        // instances delivered (standard signals coalesce):
+        // wake again so the next one is delivered too.
+        drop(reg);
+        unsafe { libc::kill(recipient_tgid, libc::SIGCHLD) };
+    }
+    n
+}
+
+pub fn note_sigchld_action(tgid: i32, ign: bool, nocldstop: bool) {
+    VTRACE
+        .lock()
+        .unwrap()
+        .sigchld_action
+        .insert(tgid, SigchldAction { ign, nocldstop });
+}
+
+pub fn ppid_of(tid: i32) -> Option<i32> {
+    VTRACE.lock().unwrap().ppids.get(&tid).copied()
 }
 
 pub fn note_tid(tid: i32) {
@@ -399,11 +498,12 @@ pub async fn park(
         tid,
         &format!("park sig={} event={}", stop.sig, stop.event),
     );
-    let notify = {
+    let (notify, tracer_tgid) = {
         let mut reg = VTRACE.lock().unwrap();
         let Some(t) = reg.tracees.get_mut(&tid) else {
             return ParkOutcome { mode: Resume::Cont, sig: 0 };
         };
+        let tracer_tgid = t.tracer_tgid;
         t.stop = Some(stop);
         t.reported = false;
         t.regs = Some(regs);
@@ -415,9 +515,12 @@ pub async fn park(
         }
         t.event_msg = event_msg;
         t.resumed = false;
-        t.notify.clone()
+        (t.notify.clone(), tracer_tgid)
     };
     wake_all();
+    // Kernel ptrace_stop notifies the tracer with SIGCHLD
+    // CLD_TRAPPED (do_notify_parent_cldstop for_ptracer).
+    queue_cld(tracer_tgid, libc::CLD_TRAPPED, stop.sig & 0x7f, tid);
     loop {
         let notified = notify.notified();
         tokio::pin!(notified);
@@ -534,6 +637,7 @@ pub fn set_siginfo(tracer_tgid: i32, tid: i32, info: [u8; 128]) -> Result<(), Er
 pub fn note_thread_start(tid: i32, ppid: i32) -> bool {
     let mut reg = VTRACE.lock().unwrap();
     reg.known.insert(tid);
+    reg.ppids.insert(tid, ppid);
     if reg.tracees.contains_key(&tid) {
         return reg.tracees[&tid].stop.is_some();
     }
@@ -621,16 +725,29 @@ fn detach_tracees<F: Fn(&VTracee) -> bool>(owned: F) {
 }
 
 pub fn note_exit(tid: i32, raw_status: i32) {
-    {
+    let tracer_tgid = {
         let mut reg = VTRACE.lock().unwrap();
-        if let Some(t) = reg.tracees.get_mut(&tid) {
+        let tracer_tgid = if let Some(t) = reg.tracees.get_mut(&tid) {
             if t.exited.is_none() {
                 t.exited = Some(raw_status);
             }
+            Some(t.tracer_tgid)
         } else {
             reg.exited_tids.insert(tid, raw_status);
-        }
+            None
+        };
         reg.known.remove(&tid);
+        tracer_tgid
+    };
+    if let Some(tracer_tgid) = tracer_tgid {
+        let (code, status) = if raw_status & 0x7f == 0 {
+            (libc::CLD_EXITED, (raw_status >> 8) & 0xff)
+        } else if raw_status & 0x80 != 0 {
+            (libc::CLD_DUMPED, raw_status & 0x7f)
+        } else {
+            (libc::CLD_KILLED, raw_status & 0x7f)
+        };
+        queue_cld(tracer_tgid, code, status, tid);
     }
     wake_all();
 }
@@ -826,6 +943,29 @@ mod tests {
     /// find_report must return a parked stop for spec -1 even
     /// when the caller passed want_stopped=false (the a1
     /// exec-trap wedge: waitpid(-1, 0) never saw the stop).
+    #[test]
+    fn cld_siginfo_carries_trapped_fields() {
+        let n = CldNotify { code: libc::CLD_TRAPPED, status: 5, pid: 4242 };
+        let buf = cld_siginfo(&n, 1000);
+        assert_eq!(i32::from_ne_bytes(buf[0..4].try_into().unwrap()), libc::SIGCHLD);
+        assert_eq!(i32::from_ne_bytes(buf[8..12].try_into().unwrap()), libc::CLD_TRAPPED);
+        assert_eq!(i32::from_ne_bytes(buf[16..20].try_into().unwrap()), 4242);
+        assert_eq!(u32::from_ne_bytes(buf[20..24].try_into().unwrap()), 1000);
+        assert_eq!(i32::from_ne_bytes(buf[24..28].try_into().unwrap()), 5);
+    }
+
+    #[test]
+    fn cld_suppression_matches_kernel() {
+        let nocldstop = SigchldAction { ign: false, nocldstop: true };
+        assert!(cld_suppressed(nocldstop, libc::CLD_TRAPPED));
+        assert!(cld_suppressed(nocldstop, libc::CLD_STOPPED));
+        assert!(!cld_suppressed(nocldstop, libc::CLD_EXITED));
+        let ign = SigchldAction { ign: true, nocldstop: false };
+        assert!(cld_suppressed(ign, libc::CLD_TRAPPED));
+        assert!(cld_suppressed(ign, libc::CLD_EXITED));
+        assert!(!cld_suppressed(SigchldAction::default(), libc::CLD_TRAPPED));
+    }
+
     #[test]
     fn tracer_death_resume_sig_rules() {
         let sigstop = VStop { sig: libc::SIGSTOP, event: 0, signal_stop: true };

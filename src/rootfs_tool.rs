@@ -2248,12 +2248,27 @@ impl Tool for RootfsTool {
         Ok(())
     }
 
+    /// If a CLD notification is queued for this guest
+    /// process, replace the SIGCHLD being delivered with
+    /// its kernel siginfo (CLD_TRAPPED/STOPPED/EXITED/...).
+    /// Host kill() alone would carry SI_USER.
+    fn apply_cld_siginfo<T: Guest<Self>>(&self, guest: &mut T) {
+        if let Some(n) = crate::vtrace::take_cld(guest.pid().as_raw()) {
+            let info = crate::vtrace::cld_siginfo(&n, unsafe { libc::getuid() });
+            let _ = guest.set_signal_info(info);
+        }
+    }
+
     async fn handle_signal_event<T: Guest<Self>>(
         &self,
         guest: &mut T,
         signal: reverie::Signal,
     ) -> Result<Option<reverie::Signal>, reverie::syscalls::Errno> {
         let tid = guest.tid().as_raw();
+        if signal as i32 == libc::SIGCHLD && !crate::vtrace::is_traced(tid) {
+            self.apply_cld_siginfo(guest);
+            return Ok(Some(signal));
+        }
         if crate::vtrace::is_traced(tid) {
             let raw = signal as i32;
             if raw == libc::SIGKILL {
@@ -2285,6 +2300,9 @@ impl Tool for RootfsTool {
             if out.sig == 0 {
                 return Ok(None);
             }
+            if out.sig == libc::SIGCHLD {
+                self.apply_cld_siginfo(guest);
+            }
             if out.sig == raw {
                 return Ok(Some(signal));
             }
@@ -2299,6 +2317,10 @@ impl Tool for RootfsTool {
         signal: i32,
     ) -> Result<Option<i32>, reverie::syscalls::Errno> {
         let tid = guest.tid().as_raw();
+        if signal == libc::SIGCHLD && !crate::vtrace::is_traced(tid) {
+            self.apply_cld_siginfo(guest);
+            return Ok(Some(signal));
+        }
         if crate::vtrace::is_traced(tid) && signal != libc::SIGKILL {
             let regs = guest.regs().await;
             let mut info = [0u8; 128];
@@ -2322,6 +2344,9 @@ impl Tool for RootfsTool {
                     crate::vtrace::set_step_flag(&mut r);
                 }
                 let _ = guest.set_regs(r).await;
+            }
+            if out.sig == libc::SIGCHLD {
+                self.apply_cld_siginfo(guest);
             }
             return Ok(if out.sig == 0 { None } else { Some(out.sig) });
         }
@@ -4429,6 +4454,34 @@ impl RootfsTool {
                     }
                 }
             }
+            Syscall::RtSigaction(sa) => {
+                // Track the SIGCHLD disposition for kernel
+                // SIGCHLD generation suppression
+                // (SA_NOCLDSTOP / SIG_IGN). Kernel sigaction
+                // layout: handler u64 @0, flags u64 @8.
+                if sa.signum() == libc::SIGCHLD {
+                    if let Some(act) = sa.action() {
+                        let mut raw = [0u8; 16];
+                        let read_ok = reverie::syscalls::AddrMut::from_ptr(
+                            act.as_ptr() as *mut u8,
+                        )
+                        .map(|ptr| guest.memory().read_exact(ptr, &mut raw).is_ok())
+                        .unwrap_or(false);
+                        if read_ok {
+                            let handler =
+                                u64::from_ne_bytes(raw[0..8].try_into().unwrap());
+                            let flags =
+                                u64::from_ne_bytes(raw[8..16].try_into().unwrap());
+                            crate::vtrace::note_sigchld_action(
+                                guest.pid().as_raw(),
+                                handler == 1, // SIG_IGN
+                                flags & libc::SA_NOCLDSTOP as u64 != 0,
+                            );
+                        }
+                    }
+                }
+                Ok(guest.inject(sa).await?)
+            }
             Syscall::Wait4(w) => {
                 self.vtrace_wait4(guest, w).await
             }
@@ -5516,6 +5569,11 @@ impl RootfsTool {
     async fn vtrace_park_jobstop<T: Guest<Self>>(&self, guest: &mut T) {
         let tid = guest.tid().as_raw();
         crate::vtrace::jobstop_add(tid);
+        // Group stop completion notifies the real parent
+        // (CLD_STOPPED, si_status = the stop signal).
+        if let Some(ppid) = guest.ppid().map(|p| p.as_raw()) {
+            crate::vtrace::queue_cld(ppid, libc::CLD_STOPPED, libc::SIGSTOP, tid);
+        }
         loop {
             if crate::vtrace::jobstop_take_cont(tid) {
                 break;
@@ -5530,6 +5588,17 @@ impl RootfsTool {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
         crate::vtrace::jobstop_clear(tid);
+    }
+
+    /// Kernel probe options for wait4: the caller's
+    /// options plus WNOHANG. WUNTRACED is preserved so
+    /// job-control stops of real children report; virtual
+    /// ptrace stops never reach this probe (host ptrace
+    /// stops go to the host tracer, not the real parent).
+    fn probe_options(
+        opts: reverie::syscalls::WaitPidFlag,
+    ) -> reverie::syscalls::WaitPidFlag {
+        opts | reverie::syscalls::WaitPidFlag::WNOHANG
     }
 
     /// wait4 for a virtual tracer: virtual reports first, then
@@ -5565,10 +5634,10 @@ impl RootfsTool {
                 return Ok(rep.tid as i64);
             }
             // Real-child events: probe without blocking.
-            let probe = w.with_options(
-                reverie::syscalls::WaitPidFlag::WNOHANG
-                    | (opts & !reverie::syscalls::WaitPidFlag::WUNTRACED),
-            );
+            // WUNTRACED stays: it gates job-control stops of
+            // real children (virtual ptrace stops report
+            // above regardless of it, as the kernel does).
+            let probe = w.with_options(probe_options(opts));
             // A non-child tracee (ATTACH) makes the kernel
             // probe answer ECHILD; that is "no real event",
             // not the tracer's answer.
@@ -5632,12 +5701,17 @@ impl RootfsTool {
                             (libc::CLD_KILLED, libc::WTERMSIG(st))
                         }
                     } else {
-                        (libc::CLD_STOPPED, libc::WSTOPSIG(st))
+                        // Virtual reports are ptrace stops:
+                        // CLD_TRAPPED, not CLD_STOPPED.
+                        (libc::CLD_TRAPPED, libc::WSTOPSIG(st))
                     };
                     let mut buf = [0u8; 128];
                     buf[0..4].copy_from_slice(&libc::SIGCHLD.to_ne_bytes());
                     buf[8..12].copy_from_slice(&code.to_ne_bytes());
                     buf[16..20].copy_from_slice(&rep.tid.to_ne_bytes());
+                    buf[20..24].copy_from_slice(
+                        &unsafe { libc::getuid() }.to_ne_bytes(),
+                    );
                     buf[24..28].copy_from_slice(&status.to_ne_bytes());
                     guest.memory().write_exact(ptr.cast(), &buf)?;
                 }
@@ -10841,6 +10915,21 @@ mod seams;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn job_stop_probe_keeps_wuntraced() {
+        use reverie::syscalls::WaitPidFlag;
+        let opts = WaitPidFlag::__WALL | WaitPidFlag::WUNTRACED;
+        let probe = super::RootfsTool::probe_options(opts);
+        assert!(probe.contains(WaitPidFlag::WUNTRACED));
+        assert!(probe.contains(WaitPidFlag::WNOHANG));
+        let plain = super::RootfsTool::probe_options(WaitPidFlag::__WALL);
+        assert!(!plain.contains(WaitPidFlag::WUNTRACED));
+        // Virtual ptrace stops are reported by find_report
+        // without WUNTRACED (vtrace::tests::
+        // ptrace_stop_reports_without_wuntraced); only the
+        // kernel probe for real job stops needs the flag.
+    }
+
     #[test]
     fn last_exit_proot_parity() {
         // WIFEXITED raw = code << 8; signalled raw = signal.
