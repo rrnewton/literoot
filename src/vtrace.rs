@@ -957,6 +957,65 @@ pub fn vm_write(tid: i32, addr: u64, buf: &[u8]) -> Result<usize, Errno> {
     vm_rw(tid, addr, &mut tmp, false)
 }
 
+/// Write through /proc/<tid>/mem, whose mem_rw uses
+/// FOLL_FORCE (fs/proc/base.c mem_rw), matching the
+/// kernel's POKETEXT path (ptrace_pokedata ->
+/// ptrace_access_vm(..., FOLL_FORCE), kernel/ptrace.c):
+/// read-only text is COW-broken, unmapped addresses
+/// return EIO. process_vm_writev alone cannot write
+/// text (FOLL_WRITE without FOLL_FORCE).
+fn mem_write(tid: i32, addr: u64, buf: &[u8]) -> Result<usize, Errno> {
+    use std::io::{Seek, SeekFrom, Write};
+    let path = format!("/proc/{tid}/mem");
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .map_err(|e| Errno::new(e.raw_os_error().unwrap_or(libc::EIO)))?;
+    f.seek(SeekFrom::Start(addr))
+        .map_err(|e| Errno::new(e.raw_os_error().unwrap_or(libc::EIO)))?;
+    f.write_all(buf)
+        .map_err(|e| Errno::new(e.raw_os_error().unwrap_or(libc::EIO)))?;
+    Ok(buf.len())
+}
+
+pub fn vm_write_text(tid: i32, addr: u64, buf: &[u8]) -> Result<usize, Errno> {
+    match vm_rw(tid, addr, &mut buf.to_vec(), false) {
+        Ok(n) if n == buf.len() => Ok(n),
+        _ => mem_write(tid, addr, buf),
+    }
+}
+
+/// Host ptrace GETREGSET/SETREGSET passthrough for regsets
+/// the snapshot does not serve (NT_X86_XSTATE, NT_FPREGSET):
+/// the host kernel applies ptrace_regset semantics
+/// (iov_len % size EINVAL, iov_len truncated to the
+/// regset total and written back). Returns the host
+/// iov_len after the call.
+pub fn host_regset(tid: i32, get: bool, nt: u32, buf: &mut [u8]) -> Result<usize, Errno> {
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+        iov_len: buf.len(),
+    };
+    let req = if get {
+        libc::PTRACE_GETREGSET
+    } else {
+        libc::PTRACE_SETREGSET
+    };
+    let rc = unsafe { libc::ptrace(req, tid, nt as usize, &mut iov as *mut libc::iovec) };
+    if rc != 0 {
+        return Err(Errno::new(
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO),
+        ));
+    }
+    Ok(iov.iov_len)
+}
+
+/// Kernel ptrace_regset length rule: the copied length is
+/// min(guest iov_len, regset total), written back.
+pub fn regset_copy_len(guest_len: usize, regset_total: usize) -> usize {
+    guest_len.min(regset_total)
+}
+
 fn vm_rw(tid: i32, addr: u64, buf: &mut [u8], read: bool) -> Result<usize, Errno> {
     let local = libc::iovec {
         iov_base: buf.as_mut_ptr() as *mut libc::c_void,
@@ -988,6 +1047,28 @@ mod tests {
     /// find_report must return a parked stop for spec -1 even
     /// when the caller passed want_stopped=false (the a1
     /// exec-trap wedge: waitpid(-1, 0) never saw the stop).
+    #[test]
+    fn regset_length_writeback_truncates() {
+        assert_eq!(regset_copy_len(100, 2696), 100);
+        assert_eq!(regset_copy_len(4000, 2696), 2696);
+        assert_eq!(regset_copy_len(0, 512), 0);
+    }
+
+    #[test]
+    fn mem_write_fallback_writes_readonly() {
+        static TABLE: &[u8; 4] = b"test";
+        let tid = unsafe { libc::gettid() } as i32;
+        let addr = TABLE.as_ptr() as u64;
+        // Write the same bytes back through the FOLL_FORCE
+        // path: read-only data must accept the write.
+        assert_eq!(vm_write_text(tid, addr, b"test"), Ok(4));
+        let mut back = [0u8; 4];
+        assert_eq!(vm_read(tid, addr, &mut back), Ok(4));
+        assert_eq!(&back, b"test");
+        // Unmapped address: EIO, as the kernel's poke.
+        assert!(vm_write_text(tid, 0x10, b"test").is_err());
+    }
+
     #[test]
     fn tgkill_sigstop_self_parks() {
         // tgkill(SIGSTOP) to self, traced: park as a

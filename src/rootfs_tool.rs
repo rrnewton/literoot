@@ -4272,7 +4272,7 @@ impl RootfsTool {
                             return Err(Errno::ESRCH.into());
                         }
                         let word = (raw_args.arg3 as u64).to_ne_bytes();
-                        let n = crate::vtrace::vm_write(target, addr_raw as u64, &word)?;
+                        let n = crate::vtrace::vm_write_text(target, addr_raw as u64, &word)?;
                         if n < 8 {
                             return Err(Errno::EIO.into());
                         }
@@ -4302,8 +4302,37 @@ impl RootfsTool {
                     x if x == 0x4204 || x == 0x4205 => {
                         // GETREGSET/SETREGSET: addr = NT type, data = iovec*.
                         if addr_raw != 1 {
-                            // Only NT_PRSTATUS is served from the snapshot.
-                            return Err(Errno::EIO.into());
+                            // NT_X86_XSTATE / NT_FPREGSET et al:
+                            // pass the host regset through (the
+                            // host kernel applies ptrace_regset
+                            // truncation and iov_len write-back).
+                            let iov_ptr = data.ok_or(Errno::EFAULT)?;
+                            let iov: libc::iovec = guest.memory().read_value(iov_ptr.cast()).map_err(Error::from)?;
+                            let cap = (iov.iov_len as usize).min(16384);
+                            let mut buf = vec![0u8; cap];
+                            if x == 0x4205 && cap > 0 {
+                                let src = reverie::syscalls::AddrMut::from_ptr(
+                                    iov.iov_base as *mut u8,
+                                )
+                                .ok_or(Errno::EFAULT)?;
+                                guest.memory().read_exact(src, &mut buf).map_err(Error::from)?;
+                            }
+                            let host_len = crate::vtrace::host_regset(
+                                target,
+                                x == 0x4204,
+                                addr_raw as u32,
+                                &mut buf,
+                            )?;
+                            if x == 0x4204 && host_len > 0 {
+                                let dst = reverie::syscalls::AddrMut::from_ptr(
+                                    iov.iov_base as *mut u8,
+                                )
+                                .ok_or(Errno::EFAULT)?;
+                                guest.memory().write_exact(dst, &buf[..host_len.min(cap)]).map_err(Error::from)?;
+                            }
+                            let new_iov = libc::iovec { iov_base: iov.iov_base, iov_len: host_len };
+                            guest.memory().write_value(iov_ptr.cast(), &new_iov).map_err(Error::from)?;
+                            return Ok(0);
                         }
                         let iov_ptr = data.ok_or(Errno::EFAULT)?;
                         let iov: libc::iovec = guest.memory().read_value(iov_ptr.cast()).map_err(Error::from)?;
