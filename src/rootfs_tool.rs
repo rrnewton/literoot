@@ -776,6 +776,9 @@ pub(crate) struct ProcState {
     pub(crate) getcwd_scratch: Option<usize>,
     /// Guest path of the current program image (for
     /// /proc/self/exe de-translation; seeded from Config).
+    /// Guest pid before the in-flight execve (kernel
+    /// PTRACE_EVENT_EXEC eventmsg is the old vpid).
+    pub(crate) pre_exec_pid: i32,
     pub(crate) exe_guest: PathBuf,
     /// `exe_guest` is a HOST path: the file an execve reached through
     /// another process's directory link has no guest name.
@@ -1030,6 +1033,7 @@ impl Default for RootfsTool {
                 scratch_image: next_scratch_image(),
                 free_scratch: Vec::new(),
                 getcwd_scratch: None,
+                pre_exec_pid: 0,
                 exe_guest: PathBuf::new(),
                 exe_host: false,
                 fake: None,
@@ -2477,13 +2481,17 @@ impl Tool for RootfsTool {
             } else {
                 0
             };
+            let old_vpid = {
+                let st = self.state.lock().unwrap();
+                if st.pre_exec_pid != 0 { st.pre_exec_pid } else { guest.pid().as_raw() }
+            };
             let out = crate::vtrace::park(
                 guest.tid().as_raw(),
                 crate::vtrace::VStop { sig: libc::SIGTRAP, event, signal_stop: false },
                 regs,
                 None,
                 None,
-                0,
+                old_vpid as u64,
             )
             .await;
             if let Some(mut r) = crate::vtrace::take_regs(guest.tid().as_raw()) {
@@ -2779,7 +2787,7 @@ impl Tool for RootfsTool {
                     is_error: false,
                 }),
                 None,
-                0,
+                1,
             )
             .await;
             if let Some(mut r) = crate::vtrace::take_regs(vt_tid) {
@@ -2963,7 +2971,7 @@ impl Tool for RootfsTool {
                         is_error,
                     }),
                     None,
-                    0,
+                    2,
                 )
                 .await;
                 if let Some(mut r) = crate::vtrace::take_regs(vt_tid) {
@@ -5019,6 +5027,7 @@ impl RootfsTool {
                 Ok(ret)
             }
             Syscall::Execve(execve) => {
+                self.state.lock().unwrap().pre_exec_pid = guest.pid().as_raw();
                 // Initial launcher execve: its path is already a
                 // host path inside the rootfs (the launcher execs
                 // the translated program/interp) — pass through.
