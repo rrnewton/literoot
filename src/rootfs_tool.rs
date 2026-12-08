@@ -2729,6 +2729,119 @@ impl Tool for RootfsTool {
             vt_syscall_stop = out.mode == crate::vtrace::Resume::Syscall;
             crate::vtrace::deliver_resume_signal(vt_tid, out.sig);
         }
+        let result = self.dispatch_syscall_inner(guest, syscall, swallow_armed).await;
+        // Guest-ptrace fork/clone event stop, or syscall-exit stop.
+        if crate::vtrace::is_traced(vt_tid) {
+            let mut fork_event = None;
+            if fork_like {
+                if let Ok(child) = result {
+                    if child > 0 {
+                        let event = match vt_nr {
+                            #[cfg(target_arch = "x86_64")]
+                            reverie::syscalls::Sysno::fork => crate::vtrace::EVENT_FORK,
+                            #[cfg(target_arch = "x86_64")]
+                            reverie::syscalls::Sysno::vfork => crate::vtrace::EVENT_VFORK,
+                            _ => crate::vtrace::EVENT_CLONE,
+                        };
+                        fork_event = crate::vtrace::note_fork_child(vt_tid, child as i32, event)
+                            .map(|e| (e, child as u64));
+                    }
+                }
+            }
+            if let Some((event, child_pid)) = fork_event {
+                let regs = guest.regs().await;
+                let out = crate::vtrace::park(
+                    vt_tid,
+                    crate::vtrace::VStop { sig: libc::SIGTRAP, event },
+                    regs,
+                    None,
+                    None,
+                    child_pid,
+                )
+                .await;
+                if let Some(mut r) = crate::vtrace::take_regs(vt_tid) {
+                    if out.mode == crate::vtrace::Resume::Step {
+                        crate::vtrace::set_step_flag(&mut r);
+                    }
+                    let _ = guest.set_regs(r).await;
+                }
+                crate::vtrace::deliver_resume_signal(vt_tid, out.sig);
+            } else if vt_syscall_stop
+                && !matches!(
+                    vt_nr,
+                    reverie::syscalls::Sysno::exit | reverie::syscalls::Sysno::exit_group
+                )
+            {
+                let (ret, is_error) = match &result {
+                    Ok(v) => (*v, false),
+                    Err(e) => (-(match e {
+                        Error::Errno(en) => en.into_raw() as i64,
+                        _ => libc::EIO as i64,
+                    }), true),
+                };
+                // The exit-stop register snapshot must carry
+                // the syscall result (GETREGS at an exit stop
+                // reads rax/x0).
+                let mut regs = guest.regs().await;
+                #[cfg(target_arch = "x86_64")]
+                {
+                    regs.rax = ret as u64;
+                }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    regs.regs[0] = ret as u64;
+                }
+                let sig = if crate::vtrace::options_of(vt_tid) & crate::vtrace::O_TRACESYSGOOD != 0 {
+                    libc::SIGTRAP | 0x80
+                } else {
+                    libc::SIGTRAP
+                };
+                let out = crate::vtrace::park(
+                    vt_tid,
+                    crate::vtrace::VStop { sig, event: 0 },
+                    regs,
+                    Some(crate::vtrace::SyscallInfo {
+                        op: 1,
+                        nr: vt_nr as i64,
+                        args: vt_args,
+                        ret,
+                        is_error,
+                    }),
+                    None,
+                    0,
+                )
+                .await;
+                if let Some(mut r) = crate::vtrace::take_regs(vt_tid) {
+                    if out.mode == crate::vtrace::Resume::Step {
+                        crate::vtrace::set_step_flag(&mut r);
+                    }
+                    let _ = guest.set_regs(r).await;
+                }
+                crate::vtrace::deliver_resume_signal(vt_tid, out.sig);
+            }
+        }
+        if fork_like && guest.config().kill_on_exit {
+            if let Ok(child) = result {
+                if child > 0 {
+                    // Parent side of a successful fork: register
+                    // the child before it can fork again (hop
+                    // chains register every link).
+                    register_fork_child(child as i32);
+                }
+            }
+        }
+        result
+    }
+
+    /// The syscall dispatch proper (gates + match). Split from
+    /// handle_syscall_event so the guest-ptrace exit/fork
+    /// stops wrap every return path of every arm.
+    async fn dispatch_syscall_inner<T: Guest<Self>>(
+        &self,
+        guest: &mut T,
+        syscall: Syscall,
+        swallow_armed: bool,
+    ) -> Result<i64, Error> {
         if let Some(answer) = self.seccomp_install(guest, syscall).await {
             return answer;
         }
@@ -2738,7 +2851,7 @@ impl Tool for RootfsTool {
         if let Some(answer) = self.dead_base_gate(guest, syscall).await {
             return answer;
         }
-        let result = match syscall {
+        match syscall {
             Syscall::Openat(openat) => {
                 // O_CREAT opens can create components (kind
                 // changes); plain opens cannot — gate the bump
@@ -5162,108 +5275,7 @@ impl Tool for RootfsTool {
                 Ok(ret)
             }
             other => Ok(guest.inject(other).await?),
-        };
-        // Guest-ptrace fork/clone event stop, or syscall-exit stop.
-        if crate::vtrace::is_traced(vt_tid) {
-            let mut fork_event = None;
-            if fork_like {
-                if let Ok(child) = result {
-                    if child > 0 {
-                        let event = match vt_nr {
-                            #[cfg(target_arch = "x86_64")]
-                            reverie::syscalls::Sysno::fork => crate::vtrace::EVENT_FORK,
-                            #[cfg(target_arch = "x86_64")]
-                            reverie::syscalls::Sysno::vfork => crate::vtrace::EVENT_VFORK,
-                            _ => crate::vtrace::EVENT_CLONE,
-                        };
-                        fork_event = crate::vtrace::note_fork_child(vt_tid, child as i32, event)
-                            .map(|e| (e, child as u64));
-                    }
-                }
-            }
-            if let Some((event, child_pid)) = fork_event {
-                let regs = guest.regs().await;
-                let out = crate::vtrace::park(
-                    vt_tid,
-                    crate::vtrace::VStop { sig: libc::SIGTRAP, event },
-                    regs,
-                    None,
-                    None,
-                    child_pid,
-                )
-                .await;
-                if let Some(mut r) = crate::vtrace::take_regs(vt_tid) {
-                    if out.mode == crate::vtrace::Resume::Step {
-                        crate::vtrace::set_step_flag(&mut r);
-                    }
-                    let _ = guest.set_regs(r).await;
-                }
-                crate::vtrace::deliver_resume_signal(vt_tid, out.sig);
-            } else if vt_syscall_stop
-                && !matches!(
-                    vt_nr,
-                    reverie::syscalls::Sysno::exit | reverie::syscalls::Sysno::exit_group
-                )
-            {
-                let (ret, is_error) = match &result {
-                    Ok(v) => (*v, false),
-                    Err(e) => (-(match e {
-                        Error::Errno(en) => en.into_raw() as i64,
-                        _ => libc::EIO as i64,
-                    }), true),
-                };
-                // The exit-stop register snapshot must carry
-                // the syscall result (GETREGS at an exit stop
-                // reads rax/x0).
-                let mut regs = guest.regs().await;
-                #[cfg(target_arch = "x86_64")]
-                {
-                    regs.rax = ret as u64;
-                }
-                #[cfg(target_arch = "aarch64")]
-                {
-                    regs.regs[0] = ret as u64;
-                }
-                let sig = if crate::vtrace::options_of(vt_tid) & crate::vtrace::O_TRACESYSGOOD != 0 {
-                    libc::SIGTRAP | 0x80
-                } else {
-                    libc::SIGTRAP
-                };
-                let out = crate::vtrace::park(
-                    vt_tid,
-                    crate::vtrace::VStop { sig, event: 0 },
-                    regs,
-                    Some(crate::vtrace::SyscallInfo {
-                        op: 1,
-                        nr: vt_nr as i64,
-                        args: vt_args,
-                        ret,
-                        is_error,
-                    }),
-                    None,
-                    0,
-                )
-                .await;
-                if let Some(mut r) = crate::vtrace::take_regs(vt_tid) {
-                    if out.mode == crate::vtrace::Resume::Step {
-                        crate::vtrace::set_step_flag(&mut r);
-                    }
-                    let _ = guest.set_regs(r).await;
-                }
-                crate::vtrace::deliver_resume_signal(vt_tid, out.sig);
-            }
         }
-        if fork_like && guest.config().kill_on_exit {
-            if let Ok(child) = result {
-                if child > 0 {
-                    // Parent side of a successful fork: register
-                    // the child before it can fork again (hop
-                    // chains register every link).
-                    register_fork_child(child as i32);
-                }
-            }
-        }
-        result
     }
 }
 
