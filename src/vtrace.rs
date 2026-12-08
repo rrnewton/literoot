@@ -100,6 +100,10 @@ pub struct VTracee {
     pub exited: Option<i32>,
     pub seized: bool,
     pub interrupt_pending: bool,
+    /// DETACH requested: the entry dies when the parked
+    /// tracee acknowledges the resume, so the detach signal
+    /// is not lost.
+    pub detached: bool,
 }
 
 impl VTracee {
@@ -121,6 +125,7 @@ impl VTracee {
             exited: None,
             seized: false,
             interrupt_pending: false,
+            detached: false,
         }
     }
 }
@@ -259,9 +264,8 @@ pub fn detach(tracer_tgid: i32, tid: i32, sig: i32) -> Result<(), Errno> {
         t.resume = Resume::Cont;
         t.resume_sig = sig;
         t.resumed = true;
-        let n = t.notify.clone();
-        reg.tracees.remove(&tid);
-        n
+        t.detached = true;
+        t.notify.clone()
     };
     notify.notify_waiters();
     wake_all();
@@ -333,9 +337,13 @@ pub async fn park(
             match reg.tracees.get_mut(&tid) {
                 Some(t) if t.resumed => {
                     let out = ParkOutcome { mode: t.resume, sig: t.resume_sig };
-                    t.stop = None;
-                    t.reported = false;
-                    t.resumed = false;
+                    if t.detached {
+                        reg.tracees.remove(&tid);
+                    } else {
+                        t.stop = None;
+                        t.reported = false;
+                        t.resumed = false;
+                    }
                     return out;
                 }
                 Some(_) => {}
