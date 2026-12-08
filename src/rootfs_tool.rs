@@ -2681,7 +2681,7 @@ impl Tool for RootfsTool {
             }
         }
         // aarch64 has no fork/vfork syscalls; only clone/clone3.
-        let fork_like = match syscall.number() {
+        let mut fork_like = match syscall.number() {
             #[cfg(target_arch = "x86_64")]
             reverie::syscalls::Sysno::fork | reverie::syscalls::Sysno::vfork => true,
             reverie::syscalls::Sysno::clone | reverie::syscalls::Sysno::clone3 => true,
@@ -2690,10 +2690,14 @@ impl Tool for RootfsTool {
         // Guest-ptrace syscall-entry stop: park before any
         // literoot processing so the tracer sees the raw syscall.
         let vt_tid = guest.tid().as_raw();
-        let (vt_nr, vt_args) = {
+        let (mut vt_nr, mut vt_args) = {
             let (_, a) = syscall.into_parts();
             (syscall.number(), [a.arg0 as u64, a.arg1 as u64, a.arg2 as u64, a.arg3 as u64, a.arg4 as u64, a.arg5 as u64])
         };
+        let mut syscall = syscall;
+        // A tracer that sets orig_rax=-1 at the entry stop
+        // skips the syscall; rax is its return value.
+        let mut vt_skip: Option<i64> = None;
         let mut vt_syscall_stop = crate::vtrace::is_traced(vt_tid)
             && crate::vtrace::resume_mode(vt_tid) == Some(crate::vtrace::Resume::Syscall);
         if vt_syscall_stop {
@@ -2723,17 +2727,62 @@ impl Tool for RootfsTool {
                     crate::vtrace::set_step_flag(&mut r);
                 }
                 let _ = guest.set_regs(r).await;
+                // Honor a tracer rewrite of the syscall at the
+                // entry stop (proot-as-guest-tracer rewrites
+                // numbers and path arguments this way): rebuild
+                // the dispatched syscall from the resumed regs
+                // when the number or any argument changed.
+                #[cfg(target_arch = "x86_64")]
+                let (nr_reg, arg_regs, ret_reg) = (
+                    r.orig_rax,
+                    [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9],
+                    r.rax,
+                );
+                #[cfg(target_arch = "aarch64")]
+                let (nr_reg, arg_regs, ret_reg) = (
+                    r.regs[8],
+                    [r.regs[0], r.regs[1], r.regs[2], r.regs[3], r.regs[4], r.regs[5]],
+                    r.regs[0],
+                );
+                if nr_reg == u64::MAX {
+                    vt_skip = Some(ret_reg as i64);
+                } else if nr_reg != vt_nr as u64 || arg_regs != vt_args {
+                    if let Some(nr) = reverie::syscalls::Sysno::new(nr_reg as usize) {
+                        vt_nr = nr;
+                        vt_args = arg_regs;
+                        syscall = reverie::syscalls::Syscall::from_raw(
+                            nr,
+                            reverie::syscalls::SyscallArgs::new(
+                                arg_regs[0] as usize,
+                                arg_regs[1] as usize,
+                                arg_regs[2] as usize,
+                                arg_regs[3] as usize,
+                                arg_regs[4] as usize,
+                                arg_regs[5] as usize,
+                            ),
+                        );
+                    }
+                }
             }
             // The exit stop belongs to this resume: a CONT
             // resume at the entry stop cancels it.
             vt_syscall_stop = out.mode == crate::vtrace::Resume::Syscall;
             crate::vtrace::deliver_resume_signal(vt_tid, out.sig);
         }
-        let result = self.dispatch_syscall_inner(guest, syscall, swallow_armed).await;
+        fork_like = match vt_nr {
+            #[cfg(target_arch = "x86_64")]
+            reverie::syscalls::Sysno::fork | reverie::syscalls::Sysno::vfork => true,
+            reverie::syscalls::Sysno::clone | reverie::syscalls::Sysno::clone3 => true,
+            _ => false,
+        };
+        let result = match vt_skip {
+            Some(ret) => Ok(ret),
+            None => self.dispatch_syscall_inner(guest, syscall, swallow_armed).await,
+        };
         // Guest-ptrace fork/clone event stop, or syscall-exit stop.
         if crate::vtrace::is_traced(vt_tid) {
             let mut fork_event = None;
-            if fork_like {
+            if fork_like && vt_skip.is_none() {
                 if let Ok(child) = result {
                     if child > 0 {
                         let event = match vt_nr {
