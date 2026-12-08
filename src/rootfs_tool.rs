@@ -2670,7 +2670,7 @@ impl Tool for RootfsTool {
             let (_, a) = syscall.into_parts();
             (syscall.number(), [a.arg0 as u64, a.arg1 as u64, a.arg2 as u64, a.arg3 as u64, a.arg4 as u64, a.arg5 as u64])
         };
-        let vt_syscall_stop = crate::vtrace::is_traced(vt_tid)
+        let mut vt_syscall_stop = crate::vtrace::is_traced(vt_tid)
             && crate::vtrace::resume_mode(vt_tid) == Some(crate::vtrace::Resume::Syscall);
         if vt_syscall_stop {
             let regs = guest.regs().await;
@@ -2697,7 +2697,9 @@ impl Tool for RootfsTool {
             if let Some(r) = crate::vtrace::take_regs(vt_tid) {
                 let _ = guest.set_regs(r).await;
             }
-            let _ = out;
+            // The exit stop belongs to this resume: a CONT
+            // resume at the entry stop cancels it.
+            vt_syscall_stop = out.mode == crate::vtrace::Resume::Syscall;
         }
         if let Some(answer) = self.seccomp_install(guest, syscall).await {
             return answer;
@@ -5172,7 +5174,18 @@ impl Tool for RootfsTool {
                         _ => libc::EIO as i64,
                     }), true),
                 };
-                let regs = guest.regs().await;
+                // The exit-stop register snapshot must carry
+                // the syscall result (GETREGS at an exit stop
+                // reads rax/x0).
+                let mut regs = guest.regs().await;
+                #[cfg(target_arch = "x86_64")]
+                {
+                    regs.rax = ret as u64;
+                }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    regs.regs[0] = ret as u64;
+                }
                 let sig = if crate::vtrace::options_of(vt_tid) & crate::vtrace::O_TRACESYSGOOD != 0 {
                     libc::SIGTRAP | 0x80
                 } else {
