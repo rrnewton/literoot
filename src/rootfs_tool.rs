@@ -2890,6 +2890,7 @@ impl Tool for RootfsTool {
                             }
                             _ => crate::vtrace::EVENT_CLONE,
                         };
+                        crate::vtrace::note_spawner(child as i32, vt_tid);
                         fork_event = crate::vtrace::note_fork_child(vt_tid, child as i32, event)
                             .map(|e| (e, child as u64));
                     }
@@ -4224,6 +4225,10 @@ impl RootfsTool {
                 Err(reverie::syscalls::Errno::EOPNOTSUPP.into())
             }
             Syscall::Ptrace(pt) => {
+                crate::debug_log::line(
+                    guest.tid().as_raw(),
+                    &format!("ptrace req={} target={}", pt.request(), pt.pid()),
+                );
                 use reverie::syscalls::Errno;
                 // Guest ptrace on the ptrace backend is served by
                 // the virtual tracer registry (vtrace): the kernel

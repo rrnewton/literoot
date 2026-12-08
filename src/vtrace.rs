@@ -181,6 +181,10 @@ pub struct Registry {
     pub exited_tids: HashMap<i32, i32>,
     /// Every guest tid the Tool has seen (attach target check).
     pub known: std::collections::HashSet<i32>,
+    /// Forking thread tid per child tid: the kernel's
+    /// TRACEME tracer identity is the forking thread, and
+    /// TracerPid names that thread, not the process.
+    pub spawner_tids: HashMap<i32, i32>,
 }
 
 pub static VTRACE: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
@@ -378,13 +382,25 @@ pub fn note_sigchld_action(tgid: i32, ign: bool, nocldstop: bool) {
 }
 
 /// The virtual tracer of a tid, if it is virtual-traced.
+/// The kernel-visible tracer thread id (TracerPid names
+/// a thread, not a process).
 pub fn tracer_of(tid: i32) -> Option<i32> {
     VTRACE
         .lock()
         .unwrap()
         .tracees
         .get(&tid)
-        .map(|t| t.tracer_tgid)
+        .map(|t| t.tracer_tid)
+}
+
+/// Record the forking thread for a new child (clone/fork
+/// dispatch in the parent's handler).
+pub fn note_spawner(child_tid: i32, parent_tid: i32) {
+    VTRACE
+        .lock()
+        .unwrap()
+        .spawner_tids
+        .insert(child_tid, parent_tid);
 }
 
 pub fn ppid_of(tid: i32) -> Option<i32> {
@@ -468,10 +484,10 @@ pub fn traceme(tid: i32, tgid: i32, ppid: i32) -> Result<(), Errno> {
         }
         return Ok(());
     }
-    // The tracer thread is the parent process's main thread as
-    // far as the kernel tracer identity goes; wait matching is
-    // by tgid.
-    reg.tracees.insert(tid, VTracee::new(ppid, ppid));
+    // The kernel's TRACEME tracer is the forking thread;
+    // wait matching is by tgid, TracerPid by thread.
+    let tracer_tid = reg.spawner_tids.get(&tid).copied().unwrap_or(ppid);
+    reg.tracees.insert(tid, VTracee::new(ppid, tracer_tid));
     drop(reg);
     wake_all();
     Ok(())
@@ -1291,6 +1307,16 @@ mod tests {
         let mut reg = VTRACE.lock().unwrap();
         reg.tracees.remove(&child);
         reg.tracees.remove(&424_603);
+    }
+
+    #[test]
+    fn traceme_tracer_pid_is_spawner_thread() {
+        let (parent_tgid, parent_tid, child) = (424_950, 424_951, 424_952);
+        note_thread_start(child, parent_tgid);
+        note_spawner(child, parent_tid);
+        traceme(child, child, parent_tgid).unwrap();
+        assert_eq!(tracer_of(child), Some(parent_tid));
+        VTRACE.lock().unwrap().tracees.remove(&child);
     }
 
     #[test]
