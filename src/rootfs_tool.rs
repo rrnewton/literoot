@@ -2147,7 +2147,7 @@ impl Tool for RootfsTool {
         // starts stopped; park until its tracer resumes it.
         if crate::vtrace::is_stopped(guest.tid().as_raw()) {
             let regs = guest.regs().await;
-            crate::vtrace::park(
+            let out = crate::vtrace::park(
                 guest.tid().as_raw(),
                 crate::vtrace::VStop { sig: libc::SIGSTOP, event: 0 },
                 regs,
@@ -2157,13 +2157,12 @@ impl Tool for RootfsTool {
             )
             .await;
             if let Some(mut r) = crate::vtrace::take_regs(guest.tid().as_raw()) {
-                if crate::vtrace::resume_mode(guest.tid().as_raw())
-                    == Some(crate::vtrace::Resume::Step)
-                {
+                if out.mode == crate::vtrace::Resume::Step {
                     crate::vtrace::set_step_flag(&mut r);
                 }
                 let _ = guest.set_regs(r).await;
             }
+            crate::vtrace::deliver_resume_signal(guest.tid().as_raw(), out.sig);
         }
         // In-guest, a fork child re-placed its own copies of the
         // shared memfds in `new` (preload/src/runtime_memfds.rs).
@@ -2429,7 +2428,7 @@ impl Tool for RootfsTool {
             } else {
                 0
             };
-            crate::vtrace::park(
+            let out = crate::vtrace::park(
                 guest.tid().as_raw(),
                 crate::vtrace::VStop { sig: libc::SIGTRAP, event },
                 regs,
@@ -2439,13 +2438,12 @@ impl Tool for RootfsTool {
             )
             .await;
             if let Some(mut r) = crate::vtrace::take_regs(guest.tid().as_raw()) {
-                if crate::vtrace::resume_mode(guest.tid().as_raw())
-                    == Some(crate::vtrace::Resume::Step)
-                {
+                if out.mode == crate::vtrace::Resume::Step {
                     crate::vtrace::set_step_flag(&mut r);
                 }
                 let _ = guest.set_regs(r).await;
             }
+            crate::vtrace::deliver_resume_signal(guest.tid().as_raw(), out.sig);
         }
         let fake = self.fake_cred_ids(guest);
         let zero_hwcap = guest
@@ -2719,6 +2717,7 @@ impl Tool for RootfsTool {
             // The exit stop belongs to this resume: a CONT
             // resume at the entry stop cancels it.
             vt_syscall_stop = out.mode == crate::vtrace::Resume::Syscall;
+            crate::vtrace::deliver_resume_signal(vt_tid, out.sig);
         }
         if let Some(answer) = self.seccomp_install(guest, syscall).await {
             return answer;
@@ -5168,7 +5167,7 @@ impl Tool for RootfsTool {
             }
             if let Some((event, child_pid)) = fork_event {
                 let regs = guest.regs().await;
-                crate::vtrace::park(
+                let out = crate::vtrace::park(
                     vt_tid,
                     crate::vtrace::VStop { sig: libc::SIGTRAP, event },
                     regs,
@@ -5178,11 +5177,12 @@ impl Tool for RootfsTool {
                 )
                 .await;
                 if let Some(mut r) = crate::vtrace::take_regs(vt_tid) {
-                    if crate::vtrace::resume_mode(vt_tid) == Some(crate::vtrace::Resume::Step) {
+                    if out.mode == crate::vtrace::Resume::Step {
                         crate::vtrace::set_step_flag(&mut r);
                     }
                     let _ = guest.set_regs(r).await;
                 }
+                crate::vtrace::deliver_resume_signal(vt_tid, out.sig);
             } else if vt_syscall_stop
                 && !matches!(
                     vt_nr,
@@ -5213,7 +5213,7 @@ impl Tool for RootfsTool {
                 } else {
                     libc::SIGTRAP
                 };
-                crate::vtrace::park(
+                let out = crate::vtrace::park(
                     vt_tid,
                     crate::vtrace::VStop { sig, event: 0 },
                     regs,
@@ -5229,11 +5229,12 @@ impl Tool for RootfsTool {
                 )
                 .await;
                 if let Some(mut r) = crate::vtrace::take_regs(vt_tid) {
-                    if crate::vtrace::resume_mode(vt_tid) == Some(crate::vtrace::Resume::Step) {
+                    if out.mode == crate::vtrace::Resume::Step {
                         crate::vtrace::set_step_flag(&mut r);
                     }
                     let _ = guest.set_regs(r).await;
                 }
+                crate::vtrace::deliver_resume_signal(vt_tid, out.sig);
             }
         }
         if fork_like && guest.config().kill_on_exit {

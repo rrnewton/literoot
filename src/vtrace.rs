@@ -372,6 +372,16 @@ pub fn clear_step_flag(regs: &mut libc::user_regs_struct) {
     }
 }
 
+/// Deliver a tracer-chosen resume signal from a non-signal
+/// stop (syscall, exec, fork, initial): the signal re-enters
+/// through the signal-event path, which parks it as a
+/// signal-delivery stop, as the kernel does.
+pub fn deliver_resume_signal(tid: i32, sig: i32) {
+    if sig != 0 {
+        unsafe { libc::kill(tid, sig) };
+    }
+}
+
 /// The regs snapshot a SETREGS/SETREGSET may have replaced
 /// while the tracee was parked.
 pub fn take_regs(tid: i32) -> Option<libc::user_regs_struct> {
