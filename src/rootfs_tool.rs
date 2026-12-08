@@ -6987,6 +6987,10 @@ impl RootfsTool {
             ),
             _ => return,
         };
+        crate::debug_log::line(
+            sender_tid,
+            &format!("signal_send nr={} sig={} target={}", nr as usize, sig, target),
+        );
         crate::vtrace::note_signal_send(target, sig);
     }
 
