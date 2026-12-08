@@ -75,9 +75,10 @@ Explicitly out of initial scope (named refusals, never silent no-ops):
   them. Fake-root (`-0`) is identity *spoofing* only (§4.4).
 
 Defaulting rule copied from proot: with no command, literoot execs the
-rootfs's `/bin/sh` (resolved through the translated root). Exit status is
-always the guest's exit status; literoot's own setup failures exit 125
-with a named message (proot convention).
+rootfs's `/bin/sh` (resolved through the translated root). Exit status follows
+proot's last-exit rule: the exit code of the last guest process to exit
+normally (signalled exits never set it; 255 if none did); literoot's own
+setup failures exit 125 with a named message (proot convention).
 
 ## 3. Mechanism
 

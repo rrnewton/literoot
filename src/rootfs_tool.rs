@@ -1960,6 +1960,10 @@ impl Tool for RootfsTool {
     ) -> Result<(), Error> {
         // Virtual-tracer death report (the tracer's wait sees
         // this exit through the registry, not the kernel).
+        // Proot-parity exit status (event.c last_exit_status):
+        // every normally-exited guest process overwrites it;
+        // signalled exits never do.
+        note_last_exit(exit_status.into_raw());
         crate::vtrace::note_exit(pid.as_raw(), exit_status.into_raw());
         // Tracer death detaches its tracees (kernel
         // exit_ptrace): parked tracees resume detached
@@ -10670,6 +10674,39 @@ static FIRST_GUEST_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::Atomic
 /// exit code when it terminates a wedged tracer session.
 static ROOT_EXIT_RAW: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
+/// Last normally-exited guest process's exit code, in exit
+/// order (proot's last_exit_status, event.c:431/662).
+/// Signalled exits never set it (event.c:436/667).
+static LAST_EXIT_CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+pub fn last_exit_update(prev: Option<i32>, raw: i32) -> Option<i32> {
+    if raw & 0x7f == 0 {
+        Some((raw >> 8) & 0xff)
+    } else {
+        prev
+    }
+}
+
+fn note_last_exit(raw: i32) {
+    let prev = match LAST_EXIT_CODE.load(std::sync::atomic::Ordering::SeqCst) {
+        -1 => None,
+        c => Some(c),
+    };
+    if let Some(code) = last_exit_update(prev, raw) {
+        LAST_EXIT_CODE.store(code, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Proot's exit code: the last normal exit code, or 255
+/// when no guest exited normally (proot's last_exit_status
+/// starts at -1 and cli.c exits with it).
+pub fn proot_exit_code() -> u8 {
+    match LAST_EXIT_CODE.load(std::sync::atomic::Ordering::SeqCst) {
+        -1 => 255,
+        c => c as u8,
+    }
+}
+
 /// The root guest's recorded raw wait status, if observed.
 pub fn root_exit_raw() -> Option<i32> {
     match ROOT_EXIT_RAW.load(std::sync::atomic::Ordering::SeqCst) {
@@ -10804,6 +10841,17 @@ mod seams;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn last_exit_proot_parity() {
+        // WIFEXITED raw = code << 8; signalled raw = signal.
+        assert_eq!(super::last_exit_update(None, 0), Some(0));
+        assert_eq!(super::last_exit_update(Some(1), 0), Some(0));
+        assert_eq!(super::last_exit_update(Some(0), 13 << 8), Some(13));
+        assert_eq!(super::last_exit_update(Some(7), 9), Some(7));
+        assert_eq!(super::last_exit_update(None, 11), None);
+        assert_eq!(super::last_exit_update(Some(3), 0x80), Some(3));
+    }
+
     use super::*;
     use crate::exec_state::ExecState;
 
