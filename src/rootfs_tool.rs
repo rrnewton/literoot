@@ -4399,6 +4399,10 @@ impl RootfsTool {
                             guest.memory().write_value(iov_ptr.cast(), &new_iov).map_err(Error::from)?;
                             return Ok(0);
                         }
+                        crate::debug_log::line(
+                            guest.tid().as_raw(),
+                            &format!("getregset nt={} target={}", addr_raw, target),
+                        );
                         let iov_ptr = data.ok_or(reverie::syscalls::Errno::EFAULT)?;
                         let iov: libc::iovec = guest.memory().read_value(iov_ptr.cast()).map_err(Error::from)?;
                         let regs_len = std::mem::size_of::<libc::user_regs_struct>();
@@ -4435,6 +4439,10 @@ impl RootfsTool {
                     x if x == 0x420e => {
                         // PTRACE_GET_SYSCALL_INFO.
                         let info = crate::vtrace::get_syscall_info(self_tgid, target)?;
+                        crate::debug_log::line(
+                            guest.tid().as_raw(),
+                            &format!("get_syscall_info op={} ret={}", info.op, info.ret),
+                        );
                         let size = addr_raw;
                         let ptr = data.ok_or(reverie::syscalls::Errno::EFAULT)?;
                         let mut buf = [0u8; 88];
