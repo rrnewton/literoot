@@ -4241,7 +4241,7 @@ impl RootfsTool {
                             .ok_or(Errno::EFAULT)?;
                             guest.memory().write_exact(dst, &bytes[..n]).map_err(Error::from)?;
                             let new_iov = libc::iovec { iov_base: iov.iov_base, iov_len: n };
-                            guest.memory().write_value(iov_ptr, &new_iov).map_err(Error::from)?;
+                            guest.memory().write_value(iov_ptr.cast(), &new_iov).map_err(Error::from)?;
                         } else {
                             if n < regs_len {
                                 return Err(Errno::EIO.into());
