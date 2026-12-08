@@ -745,6 +745,19 @@ pub struct RootConfig {
 
 impl RootConfig {
     pub fn new(rootfs: PathBuf, mut binds: Vec<Bind>) -> Self {
+        // Realpath bind host prefixes (proot new_binding): a bind
+        // whose host is a symlink binds its target, so a guest walk
+        // that reaches this bind never re-enters it through the
+        // link (test-bind-symlink-swap: -b FOO1 -b FOO3 with
+        // FOO3 -> FOO1 looped to ELOOP when the host stayed a link).
+        // canonicalize_plain against "/" splices host symlinks
+        // through the probe cache and keeps a missing tail literal,
+        // so dangling or absent bind hosts keep their spelling.
+        for b in &mut binds {
+            if b.host.is_absolute() {
+                b.host = canonicalize_plain(Path::new("/"), &b.host);
+            }
+        }
         // Canonicalize bind guest prefixes (symlinks inside the
         // rootfs resolved): mid-walk binding substitution compares
         // canonical stacks (test-readdir-symlinked-dir).
@@ -1810,6 +1823,64 @@ mod tests {
             c.translate(Path::new("/dev/null"), Path::new("/"), None),
             PathBuf::from("/dev/null")
         );
+    }
+
+    #[test]
+    fn bind_host_symlink_binds_its_target() {
+        // test-bind-symlink-swap: FOO3 -> FOO1, FOO4 -> FOO2.
+        // Sub-case 5 (-b FOO1 -b FOO3, cat FOO1) looped to ELOOP
+        // when the FOO3 bind kept its symlink host; proot realpaths
+        // bind hosts at creation. Sub-case 1 (-b FOO3:FOO4,
+        // cat FOO2) needs the same host realpath plus guest deref.
+        let dir = std::env::temp_dir().join(format!(
+            "literoot-bind-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        let (f1, f2, f3, f4) = (
+            dir.join("FOO1"),
+            dir.join("FOO2"),
+            dir.join("FOO3"),
+            dir.join("FOO4"),
+        );
+        std::fs::write(&f1, "content of FOO1\n").unwrap();
+        std::fs::write(&f2, "content of FOO2\n").unwrap();
+        std::os::unix::fs::symlink(&f1, &f3).unwrap();
+        std::os::unix::fs::symlink(&f2, &f4).unwrap();
+
+        let sub5 = RootConfig::new(
+            PathBuf::from("/"),
+            vec![
+                Bind { guest: f1.clone(), host: f1.clone(), no_follow: false },
+                Bind { guest: f3.clone(), host: f3.clone(), no_follow: false },
+            ],
+        );
+        assert_eq!(sub5.translate(&f1, Path::new("/"), None), f1);
+        assert_eq!(sub5.translate(&f3, Path::new("/"), None), f1);
+
+        let sub1 = RootConfig::new(
+            PathBuf::from("/"),
+            vec![Bind { guest: f4.clone(), host: f3.clone(), no_follow: false }],
+        );
+        assert_eq!(sub1.translate(&f2, Path::new("/"), None), f1);
+
+        // A missing bind host keeps its spelling (no realpath to take).
+        let missing = RootConfig::new(
+            PathBuf::from("/"),
+            vec![Bind {
+                guest: PathBuf::from("/g"),
+                host: PathBuf::from("/nonexistent-literoot-bind/f"),
+                no_follow: false,
+            }],
+        );
+        assert_eq!(
+            missing.translate(Path::new("/g/x"), Path::new("/"), None),
+            PathBuf::from("/nonexistent-literoot-bind/f/x")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
