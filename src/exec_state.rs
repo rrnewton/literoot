@@ -855,6 +855,7 @@ mod tests {
             scratch_image: 3,
             free_scratch: vec![0x1000],
             getcwd_scratch: Some(0x2000),
+            pre_exec_pid: 0,
             exe_guest: PathBuf::from("/bin/sh"),
             exe_host: false,
             argv: vec![b"sh".to_vec()],
