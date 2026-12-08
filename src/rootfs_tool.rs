@@ -5857,12 +5857,7 @@ impl RootfsTool {
         guest: &mut T,
         w: reverie::syscalls::Waitid,
     ) -> Result<i64, Error> {
-        let spec = match w.which() {
-            0 => -1,      // P_ALL
-            1 => w.pid(), // P_PID
-            2 => -w.pid(), // P_PGID (matched as any in find_report)
-            _ => w.pid(),
-        };
+        let spec = Self::waitid_spec(w.which(), w.pid(), guest.tid().as_raw());
         loop {
             // waitid: exits only with WEXITED, stops only
             // with WSTOPPED, continued only WCONTINUED.
@@ -5944,6 +5939,32 @@ impl RootfsTool {
                 return Ok(0);
             }
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    /// waitid idtype -> find_report spec pid: P_ALL any,
+    /// P_PID the pid, P_PGID any (matched as any in
+    /// find_report), P_PIDFD resolves the pidfd to its
+    /// pid (the fd number is not a pid; treating it as
+    /// one made every virtual report invisible to a
+    /// pidfd wait).
+    /// The pid a pidfd names, from the sender's fdinfo
+    /// (host /proc/<tid>/fdinfo/<fd> "Pid:" line).
+    fn pidfd_target_pid(sender_tid: i32, fd: i32) -> Option<i32> {
+        let text = std::fs::read_to_string(format!("/proc/{sender_tid}/fdinfo/{fd}")).ok()?;
+        text.lines().find_map(|l| {
+            l.strip_prefix("Pid:")
+                .and_then(|v| v.trim().parse::<i32>().ok())
+        })
+    }
+
+    fn waitid_spec(which: i32, pid: i32, sender_tid: i32) -> i32 {
+        match which {
+            0 => -1,
+            1 => pid,
+            2 => -pid,
+            3 => Self::pidfd_target_pid(sender_tid, pid).unwrap_or(-1),
+            _ => pid,
         }
     }
 
@@ -11251,6 +11272,19 @@ mod tests {
                 .join("\n")
         };
         assert_eq!(strip(body), strip(&out));
+    }
+
+    #[test]
+    fn waitid_spec_resolves_pidfd() {
+        assert_eq!(super::RootfsTool::waitid_spec(0, 0, 1), -1);
+        assert_eq!(super::RootfsTool::waitid_spec(1, 4242, 1), 4242);
+        assert_eq!(super::RootfsTool::waitid_spec(2, 4242, 1), -4242);
+        let me = std::process::id() as i32;
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, me as libc::c_long, 0 as libc::c_long) };
+        assert!(fd >= 0);
+        let tid = unsafe { libc::gettid() } as i32;
+        assert_eq!(super::RootfsTool::waitid_spec(3, fd as i32, tid), me);
+        unsafe { libc::close(fd as i32) };
     }
 
     #[test]
