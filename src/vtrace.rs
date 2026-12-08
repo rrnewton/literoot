@@ -181,11 +181,19 @@ pub static VTRACE: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Regis
 /// before any tracer attaches): Reverie suppresses SIGSTOP,
 /// so the stop is emulated by parking the task's Kill
 /// handler until SIGCONT or a tracer attaches.
-pub static JOBSTOP: LazyLock<Mutex<HashSet<i32>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+/// Job-stopped tids with their wait-report state (a stop is
+/// reported once; WNOWAIT peeks without consuming).
+pub static JOBSTOP: LazyLock<Mutex<HashMap<i32, bool>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 pub static JOBCONT: LazyLock<Mutex<HashSet<i32>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+/// Continued tids not yet reported to a WCONTINUED waiter
+/// (separate from JOBCONT, which the parked task consumes).
+pub static JOBCONT_REPORT: LazyLock<Mutex<HashSet<i32>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 
 pub fn jobstop_add(tid: i32) {
-    JOBSTOP.lock().unwrap().insert(tid);
+    JOBSTOP.lock().unwrap().insert(tid, false);
+    wake_all();
 }
 
 pub fn jobstop_take_cont(tid: i32) -> bool {
@@ -193,8 +201,9 @@ pub fn jobstop_take_cont(tid: i32) -> bool {
 }
 
 pub fn jobstop_cont(tid: i32) {
-    if JOBSTOP.lock().unwrap().contains(&tid) {
+    if JOBSTOP.lock().unwrap().contains_key(&tid) {
         JOBCONT.lock().unwrap().insert(tid);
+        JOBCONT_REPORT.lock().unwrap().insert(tid);
         if let Some(ppid) = ppid_of(tid) {
             queue_cld(ppid, libc::CLD_CONTINUED, libc::SIGCONT, tid);
         }
@@ -842,6 +851,10 @@ pub struct WaitReport {
     pub tid: i32,
     pub status: i32,
     pub exited: bool,
+    /// CLD_* code for waitid (TRAPPED/STOPPED/CONTINUED/
+    /// EXITED/KILLED/DUMPED).
+    pub cld_code: i32,
+    pub cld_status: i32,
 }
 
 /// Find (without consuming) a report matching a wait spec.
@@ -866,7 +879,14 @@ pub fn find_report(
             continue;
         }
         if let Some(raw) = t.exited {
-            return Some(WaitReport { tid: *tid, status: raw, exited: true });
+            let (cld_code, cld_status) = if raw & 0x7f == 0 {
+                (libc::CLD_EXITED, (raw >> 8) & 0xff)
+            } else if raw & 0x80 != 0 {
+                (libc::CLD_DUMPED, raw & 0x7f)
+            } else {
+                (libc::CLD_KILLED, raw & 0x7f)
+            };
+            return Some(WaitReport { tid: *tid, status: raw, exited: true, cld_code, cld_status });
         }
         // Ptrace stops report regardless of WUNTRACED; the
         // want_stopped parameter is retained for call-site
@@ -875,10 +895,51 @@ pub fn find_report(
         if !t.reported {
             if let Some(stop) = t.stop {
                 let status = ((stop.event as i32) << 16) | (stop.sig << 8) | 0x7f;
-                return Some(WaitReport { tid: *tid, status, exited: false });
+                return Some(WaitReport {
+                    tid: *tid,
+                    status,
+                    exited: false,
+                    cld_code: libc::CLD_TRAPPED,
+                    cld_status: stop.sig & 0x7f,
+                });
             }
         }
-        let _ = (want_continued, wall);
+    }
+    let _ = wall;
+    // Synthesized job stops of real children: reported only
+    // with WUNTRACED/WSTOPPED, once per stop (WNOWAIT peeks
+    // via the non-consuming find; consume marks reported).
+    let spec_match = |tid: i32| {
+        (spec_pid <= 0 || tid == spec_pid)
+            && reg.ppids.get(&tid).copied() == Some(tracer_tgid)
+    };
+    if want_stopped {
+        let jobstop = JOBSTOP.lock().unwrap();
+        for (tid, reported) in jobstop.iter() {
+            if !reported && spec_match(*tid) {
+                return Some(WaitReport {
+                    tid: *tid,
+                    status: (libc::SIGSTOP << 8) | 0x7f,
+                    exited: false,
+                    cld_code: libc::CLD_STOPPED,
+                    cld_status: libc::SIGSTOP,
+                });
+            }
+        }
+    }
+    if want_continued {
+        let conts = JOBCONT_REPORT.lock().unwrap();
+        for tid in conts.iter() {
+            if spec_match(*tid) {
+                return Some(WaitReport {
+                    tid: *tid,
+                    status: 0xffff,
+                    exited: false,
+                    cld_code: libc::CLD_CONTINUED,
+                    cld_status: libc::SIGCONT,
+                });
+            }
+        }
     }
     None
 }
@@ -888,13 +949,23 @@ pub fn find_report(
 /// does not report the same stop twice (the kernel reports a
 /// stop once, then waits again only after resume).
 pub fn consume_report(tid: i32, exited: bool) {
-    let mut reg = VTRACE.lock().unwrap();
-    if exited {
-        reg.tracees.remove(&tid);
-        reg.exited_tids.remove(&tid);
-    } else if let Some(t) = reg.tracees.get_mut(&tid) {
-        t.reported = true;
+    {
+        let mut reg = VTRACE.lock().unwrap();
+        if exited {
+            reg.tracees.remove(&tid);
+            reg.exited_tids.remove(&tid);
+            return;
+        }
+        if let Some(t) = reg.tracees.get_mut(&tid) {
+            t.reported = true;
+            return;
+        }
     }
+    if let Some(reported) = JOBSTOP.lock().unwrap().get_mut(&tid) {
+        *reported = true;
+        return;
+    }
+    JOBCONT_REPORT.lock().unwrap().remove(&tid);
 }
 
 /// A stopped tracee whose stop was already reported still
@@ -1047,6 +1118,41 @@ mod tests {
     /// find_report must return a parked stop for spec -1 even
     /// when the caller passed want_stopped=false (the a1
     /// exec-trap wedge: waitpid(-1, 0) never saw the stop).
+    #[test]
+    fn jobstop_reported_once_with_wuntraced() {
+        let (parent, child) = (424_201, 424_202);
+        note_thread_start(child, parent);
+        jobstop_add(child);
+        // Without WUNTRACED: no job-stop report.
+        assert!(find_report(parent, -1, false, false, true).is_none());
+        // With WUNTRACED: (SIGSTOP<<8)|0x7f, CLD_STOPPED.
+        let rep = find_report(parent, -1, true, false, true).unwrap();
+        assert_eq!(rep.tid, child);
+        assert_eq!(rep.status, (libc::SIGSTOP << 8) | 0x7f);
+        assert_eq!(rep.cld_code, libc::CLD_STOPPED);
+        // WNOWAIT peek: still reportable before consume.
+        assert!(find_report(parent, -1, true, false, true).is_some());
+        consume_report(child, false);
+        assert!(find_report(parent, -1, true, false, true).is_none());
+        jobstop_clear(child);
+    }
+
+    #[test]
+    fn jobstop_continued_reported_with_wcontinued() {
+        let (parent, child) = (424_301, 424_302);
+        note_thread_start(child, parent);
+        jobstop_add(child);
+        assert!(find_report(parent, -1, false, true, true).is_none());
+        jobstop_cont(child);
+        let rep = find_report(parent, -1, false, true, true).unwrap();
+        assert_eq!(rep.status, 0xffff);
+        assert_eq!(rep.cld_code, libc::CLD_CONTINUED);
+        assert!(find_report(parent, -1, false, true, true).is_some());
+        consume_report(child, false);
+        assert!(find_report(parent, -1, false, true, true).is_none());
+        jobstop_clear(child);
+    }
+
     #[test]
     fn regset_length_writeback_truncates() {
         assert_eq!(regset_copy_len(100, 2696), 100);
