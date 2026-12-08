@@ -484,8 +484,11 @@ pub fn traceme(tid: i32, tgid: i32, ppid: i32) -> Result<(), Errno> {
         }
         return Ok(());
     }
-    // The kernel's TRACEME tracer is the forking thread;
-    // wait matching is by tgid, TracerPid by thread.
+    // The kernel's TRACEME tracer is the forking thread
+    // (ptrace_traceme links the child to real_parent,
+    // kernel/ptrace.c; TracerPid reports that thread,
+    // fs/proc/array.c task_state); wait matching is by
+    // tgid, TracerPid by thread.
     let tracer_tid = reg.spawner_tids.get(&tid).copied().unwrap_or(ppid);
     reg.tracees.insert(tid, VTracee::new(ppid, tracer_tid));
     drop(reg);
