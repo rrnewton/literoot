@@ -2239,7 +2239,7 @@ impl Tool for RootfsTool {
         &self,
         guest: &mut T,
         signal: reverie::Signal,
-    ) -> Result<Option<reverie::Signal>, Error> {
+    ) -> Result<Option<reverie::Signal>, reverie::syscalls::Errno> {
         let tid = guest.tid().as_raw();
         if crate::vtrace::is_traced(tid) {
             let raw = signal as i32;
@@ -2284,7 +2284,7 @@ impl Tool for RootfsTool {
         &self,
         guest: &mut T,
         signal: i32,
-    ) -> Result<Option<i32>, Error> {
+    ) -> Result<Option<i32>, reverie::syscalls::Errno> {
         let tid = guest.tid().as_raw();
         if crate::vtrace::is_traced(tid) && signal != libc::SIGKILL {
             let regs = guest.regs().await;
@@ -2882,6 +2882,12 @@ impl Tool for RootfsTool {
         result
     }
 
+}
+impl RootfsTool {
+    /// First-touch --kill-on-exit registration backstop: record
+    /// this process in the pid registry the launcher kills from
+    /// at root exit (ptrace), if creation-time registration did
+    /// not already happen on this backend.
     /// The syscall dispatch proper (gates + match). Split from
     /// handle_syscall_event so the guest-ptrace exit/fork
     /// stops wrap every return path of every arm.
@@ -4076,6 +4082,7 @@ impl Tool for RootfsTool {
                 Err(reverie::syscalls::Errno::EOPNOTSUPP.into())
             }
             Syscall::Ptrace(pt) => {
+                use reverie::syscalls::Errno;
                 // Guest ptrace on the ptrace backend is served by
                 // the virtual tracer registry (vtrace): the kernel
                 // tracer slot is Reverie's, so forwarding would
@@ -4161,7 +4168,7 @@ impl Tool for RootfsTool {
                         let msg = crate::vtrace::event_msg(self_tgid, target)?;
                         match data {
                             Some(ptr) => {
-                                guest.memory().write_value(ptr, &msg).map_err(Error::from)?;
+                                guest.memory().write_value(ptr.cast(), &msg).map_err(Error::from)?;
                                 Ok(0)
                             }
                             None => Err(Errno::EFAULT.into()),
@@ -4193,7 +4200,7 @@ impl Tool for RootfsTool {
                         let regs = crate::vtrace::get_regs(self_tgid, target)?;
                         match data {
                             Some(ptr) => {
-                                guest.memory().write_value(ptr, &regs).map_err(Error::from)?;
+                                guest.memory().write_value(ptr.cast(), &regs).map_err(Error::from)?;
                                 Ok(0)
                             }
                             None => Err(Errno::EFAULT.into()),
@@ -5326,13 +5333,7 @@ impl Tool for RootfsTool {
             other => Ok(guest.inject(other).await?),
         }
     }
-}
 
-impl RootfsTool {
-    /// First-touch --kill-on-exit registration backstop: record
-    /// this process in the pid registry the launcher kills from
-    /// at root exit (ptrace), if creation-time registration did
-    /// not already happen on this backend.
     /// wait4 for a virtual tracer: virtual reports first, then
     /// a WNOHANG kernel probe for real-child events, polling
     /// while the guest asked to block. Guests with no virtual
