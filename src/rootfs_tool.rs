@@ -11201,6 +11201,75 @@ mod tests {
     }
 
     #[test]
+    fn signal_send_senders_mark_pending() {
+        use reverie::syscalls::Sysno;
+        let me = std::process::id() as i32;
+        let child = 424_901;
+        crate::vtrace::note_thread_start(child, me);
+        let sender = 424_900;
+        let stop = libc::SIGSTOP as u64;
+        let cont = libc::SIGCONT as u64;
+        // kill(pid, SIGSTOP)
+        super::RootfsTool::note_signal_send_syscall(
+            Sysno::kill,
+            [child as u64, stop, 0, 0, 0, 0],
+            sender,
+        );
+        assert!(crate::vtrace::jobstop_active(child));
+        super::RootfsTool::note_signal_send_syscall(
+            Sysno::kill,
+            [child as u64, cont, 0, 0, 0, 0],
+            sender,
+        );
+        assert!(!crate::vtrace::jobstop_active(child));
+        // tgkill(tgid, tid, SIGSTOP)
+        super::RootfsTool::note_signal_send_syscall(
+            Sysno::tgkill,
+            [me as u64, child as u64, stop, 0, 0, 0],
+            sender,
+        );
+        assert!(crate::vtrace::jobstop_active(child));
+        crate::vtrace::jobstop_pending_clear(child);
+        // tkill(tid, SIGSTOP)
+        super::RootfsTool::note_signal_send_syscall(
+            Sysno::tkill,
+            [child as u64, stop, 0, 0, 0, 0],
+            sender,
+        );
+        assert!(crate::vtrace::jobstop_active(child));
+        crate::vtrace::jobstop_pending_clear(child);
+        // rt_sigqueueinfo(pid, SIGSTOP, info)
+        super::RootfsTool::note_signal_send_syscall(
+            Sysno::rt_sigqueueinfo,
+            [child as u64, stop, 0, 0, 0, 0],
+            sender,
+        );
+        assert!(crate::vtrace::jobstop_active(child));
+        crate::vtrace::jobstop_pending_clear(child);
+        // rt_tgsigqueueinfo(tgid, tid, SIGSTOP, info)
+        super::RootfsTool::note_signal_send_syscall(
+            Sysno::rt_tgsigqueueinfo,
+            [me as u64, child as u64, stop, 0, 0, 0],
+            sender,
+        );
+        assert!(crate::vtrace::jobstop_active(child));
+        crate::vtrace::jobstop_pending_clear(child);
+        // pidfd_send_signal: resolve a real pidfd to self.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, me as libc::c_long, 0 as libc::c_long) };
+        assert!(fd >= 0);
+        let tid = unsafe { libc::gettid() } as i32;
+        assert_eq!(super::RootfsTool::pidfd_target_pid(tid, fd as i32), Some(me));
+        super::RootfsTool::note_signal_send_syscall(
+            Sysno::new(libc::SYS_pidfd_send_signal as usize).unwrap(),
+            [fd as u64, stop, 0, 0, 0, 0],
+            tid,
+        );
+        assert!(crate::vtrace::jobstop_active(me));
+        crate::vtrace::jobstop_pending_clear(me);
+        unsafe { libc::close(fd as i32) };
+    }
+
+    #[test]
     fn status_tracer_pid_rule_cases() {
         // Running untraced guests see the substrate pid,
         // root or not (proot parity).
