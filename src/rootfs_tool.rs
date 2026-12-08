@@ -5347,7 +5347,10 @@ impl RootfsTool {
             return guest.inject(w).await.map_err(Error::from);
         }
         let opts = w.options();
-        let want_stopped = opts.contains(reverie::syscalls::WaitPidFlag::WUNTRACED) || w.pid() > 0;
+        // Ptrace stops are reported to the tracer regardless
+        // of WUNTRACED (that flag gates job-control stops
+        // only); a waitpid(-1, 0) must still see them.
+        let want_stopped = true;
         loop {
             if let Some(rep) = crate::vtrace::find_report(
                 guest.pid().as_raw(),
@@ -5414,7 +5417,7 @@ impl RootfsTool {
             if let Some(rep) = crate::vtrace::find_report(
                 guest.pid().as_raw(),
                 spec,
-                w.options() & libc::WUNTRACED != 0 || w.which() == 1,
+                true, // ptrace stops report without WUNTRACED
                 w.options() & libc::WCONTINUED != 0,
                 w.options() & libc::__WALL != 0,
             ) {
